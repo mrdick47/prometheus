@@ -64,9 +64,46 @@ class Log:
     def error(self, m): self._w("ERROR", m)
 
 
-def config_signature(emb: Embedder, chunk_max: int = extract.CHUNK_MAX_BYTES) -> str:
+def config_signature(emb: Embedder, chunk_max: int = extract.CHUNK_MAX_BYTES,
+                     extractor: str | None = None) -> str:
     return "|".join([emb.name, emb.fingerprint, str(emb.dim), QUANT,
-                     extract.EXTRACTOR_VERSION, f"chunk{chunk_max}"])
+                     extractor or extract.EXTRACTOR_VERSION, f"chunk{chunk_max}"])
+
+
+_SIG_EXTRACTOR = 4  # field of config_signature that holds the extractor identity
+
+
+def source_signature(sig: str | None, extractor: str) -> str | None:
+    """The base (model) signature with this source's extractor identity swapped in."""
+    if not sig:
+        return sig
+    parts = sig.split("|")
+    if len(parts) > _SIG_EXTRACTOR:
+        parts[_SIG_EXTRACTOR] = extractor
+    return "|".join(parts)
+
+
+_layout_cache: dict = {}
+
+
+def zim_layout(path: Path) -> str | None:
+    """SPA layout of a ZIM (see extract.zim_layout), cached per path+size+mtime."""
+    try:
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime)
+    except OSError:
+        return None
+    if key not in _layout_cache:
+        try:
+            from libzim.reader import Archive
+            _layout_cache[key] = extract.zim_layout(Archive(str(path)))
+        except Exception:
+            _layout_cache[key] = None
+    return _layout_cache[key]
+
+
+def source_extractor(src: Source) -> str:
+    return extract.extractor_id(zim_layout(src.zim))
 
 
 # -- control (pause / resume / cancel) -----------------------------------------
@@ -205,7 +242,9 @@ class Run:
 
     def _execute_locked(self, lock: SourceLock) -> dict:
         src, log, emb, mode = self.src, self.log, self.emb, self.mode
-        sig = config_signature(emb)
+        self.layout = zim_layout(src.zim)
+        self.extractor = extract.extractor_id(self.layout)
+        sig = config_signature(emb, extractor=self.extractor)
         live_exists = (src.index_dir / "state.db").is_file()
         target = src.index_dir
         res = {"source": src.id, "drive": str(src.drive), "mode": mode}
@@ -244,7 +283,7 @@ class Run:
                     store = IndexStore(target, dim=emb.dim)
             if store.get("sig") is None:
                 store.set_many({"sig": sig, "model": emb.name, "dim": emb.dim, "quant": QUANT,
-                                "extractor": extract.EXTRACTOR_VERSION,
+                                "extractor": self.extractor,
                                 "chunk_max_bytes": extract.CHUNK_MAX_BYTES,
                                 "source": src.id, "zim_filename": src.zim.name,
                                 "created": time.time()})
@@ -397,8 +436,9 @@ class Run:
                     counters["skipped_nontext"] += 1
                     continue
                 content = bytes(item.content)
-                h = hashlib.sha256(content).hexdigest()[:32]
                 path = entry.path
+                raw = extract.sidecar_raw(arc, self.layout, path, mt, content)
+                h = extract.article_hash(content, raw)
                 row = store.article_by_path(path)
                 if row and row[1] == h:
                     seen.append(row[0])
@@ -406,7 +446,8 @@ class Run:
                     if len(seen) >= 20000:
                         flush(i)
                     continue
-                text = extract.entry_to_text(mt, content)
+                text = (extract.entry_to_text(mt, content) if raw is None
+                        else extract.sidecar_text(self.layout, content, raw))
                 tb = text.encode("utf-8")
                 if mt.startswith("application/pdf") and len(tb) < self.min_pdf:
                     counters["needs_ocr_pdfs"] += 1

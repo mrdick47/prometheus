@@ -12,7 +12,7 @@ from pathlib import Path
 from . import extract
 from .config import Source, discover_sources, source_index_dirs
 from .embed import Embedder, load_embedder
-from .engine import config_signature, job_path
+from .engine import config_signature, job_path, source_extractor, source_signature, zim_layout
 from .fsutil import atomic_write_bytes, read_json, rmtree_retry
 from .lockfile import SourceLock, pid_alive
 from .store import IndexStore
@@ -53,7 +53,7 @@ def classify(src: Source, sig: str | None) -> tuple[str, dict]:
             return "building", info
         if st.get("completed") is None:
             return "failed", info
-        if sig and st.get("sig") != sig:
+        if sig and st.get("sig") != source_signature(sig, source_extractor(src)):
             return "model-mismatch", info
         if (st.get("zim_uuid") != _zim_uuid(src.zim)) or st.get("zim_size") != str(src.zim.stat().st_size):
             return "stale", info
@@ -136,6 +136,7 @@ def verify_source(src: Source, emb_sig: str | None, deep=False, samples=5, emb: 
         if not problems and src.zim.exists() and samples:
             from libzim.reader import Archive
             arc = Archive(str(src.zim))
+            layout = zim_layout(src.zim)
             rng = random.Random(seed)
             rows = st.db.execute("SELECT path,hash,nrows FROM articles WHERE nrows>0").fetchall()
             rng.shuffle(rows)
@@ -144,11 +145,13 @@ def verify_source(src: Source, emb_sig: str | None, deep=False, samples=5, emb: 
                 checked += 1
                 try:
                     e = arc.get_entry_by_path(path)
-                    c = bytes(e.get_item().content)
+                    it = e.get_item()
+                    c = bytes(it.content)
+                    raw = extract.sidecar_raw(arc, layout, path, it.mimetype, c)
                 except Exception:
                     missing += 1
                     continue
-                if hashlib.sha256(c).hexdigest()[:32] != h:
+                if extract.article_hash(c, raw) != h:
                     changed += 1
             if missing:
                 notes.append(f"{missing}/{checked} sampled articles no longer in the ZIM (stale)")
@@ -194,7 +197,9 @@ def read_chunk(st: IndexStore, arc, path: str, which: int = 0) -> str | None:
         return None
     e = arc.get_entry_by_path(path)
     item = e.get_item()
-    text = extract.entry_to_text(item.mimetype, bytes(item.content)).encode("utf-8")
+    text, _h = extract.article_text(arc, extract.zim_layout(arc), path, item.mimetype,
+                                    bytes(item.content))
+    text = text.encode("utf-8")
     return text[int(rec["start"]):int(rec["end"])].decode("utf-8", errors="replace")
 
 
@@ -210,18 +215,20 @@ def query(srcs: list[Source], emb: Embedder, text: str, k: int = 5) -> list[dict
         try:
             if st.get("model") != emb.name:
                 continue
-            if st.get("extractor") != extract.EXTRACTOR_VERSION:
+            if st.get("extractor") != source_extractor(s):
                 # offsets were computed by a different extractor: slicing would return wrong text
                 print(f"warning: {s.label}: extractor mismatch, skipped (run index rebuild {s.id})",
                       file=__import__("sys").stderr)
                 continue
             arc = Archive(str(s.zim))
+            layout = zim_layout(s.zim)
             for h in st.search(q, k=k):
                 try:
                     e = arc.get_entry_by_path(h["path"])
                     item = e.get_item()
-                    full = extract.entry_to_text(item.mimetype, bytes(item.content)).encode("utf-8")
-                    cur = hashlib.sha256(bytes(item.content)).hexdigest()[:32]
+                    full, cur = extract.article_text(arc, layout, h["path"], item.mimetype,
+                                                     bytes(item.content))
+                    full = full.encode("utf-8")
                     snippet = full[h["start"]:h["end"]].decode("utf-8", errors="replace")
                     title = e.title
                 except Exception:

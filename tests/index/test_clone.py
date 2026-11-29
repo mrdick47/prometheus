@@ -588,3 +588,122 @@ def test_shipped_clone_conf_is_all_defaults():
     repo = Path(__file__).resolve().parents[2]
     p = load_preset(repo / "nonexistent-target", repo)
     assert p.sources == [] and p.layout == "auto" and p.budget_gb == 0 and p.headroom_gb == 10
+
+
+# ---- BAC-251: stale target index (same ZIM and sig, different result) ----------------
+def build_target(pair, s, monkeypatch=None, fail_tags=(), extractor=None):
+    """Build the target's own index from its copy of the ZIM, optionally failing some
+    entries (like armypubs before the cryptography fix) or with another extractor id."""
+    from prometheus_index import engine, extract
+    ts = Source_on(pair.i, s)
+    with pytest.MonkeyPatch.context() as mp:
+        if fail_tags:
+            orig = extract.entry_to_text
+
+            def flaky(mt, content):
+                if any(t.encode() in bytes(content) for t in fail_tags):
+                    raise RuntimeError("DependencyError: cryptography>=3.1 is required for AES algorithm")
+                return orig(mt, content)
+            mp.setattr(engine.extract, "entry_to_text", flaky)
+        if extractor:
+            mp.setattr(engine.extract, "EXTRACTOR_VERSION", extractor)
+        res = Run(ts, "build", pair.i.emb, pair.i.settings, Log(None, echo=False)).execute()
+    assert res["status"] == "ok"
+    return ts
+
+
+def test_stale_fields_unit():
+    from prometheus_index.clone import stale_fields
+    src = {"extractor": "html-v1+pdf-pypdf-v1+ft", "chunks": 291751, "bytes": 125695216, "errors": "0"}
+    assert stale_fields(src, dict(src)) == []
+    assert stale_fields(src, {**src, "errors": 0}) == []            # "0" vs 0 is equal
+    tgt = {"extractor": "html-v1+pdf-pypdf-v1", "chunks": 288387, "bytes": 124120240, "errors": "1237"}
+    assert stale_fields(src, tgt) == ["extractor html-v1+pdf-pypdf-v1 != html-v1+pdf-pypdf-v1+ft",
+                                      "chunks 288387 != 291751", "bytes 124120240 != 125695216",
+                                      "errors 1237 != 0"]
+    assert stale_fields(src, {**src, "extractor": None}) == [
+        "extractor missing != html-v1+pdf-pypdf-v1+ft"]
+
+
+def test_sig_core_drops_only_the_extractor():
+    from prometheus_index.clone import sig_core
+    a = "bge|onnx:bge:1|384|int8|html-v1+pdf-pypdf-v1+ft|chunk1200"
+    b = "bge|onnx:bge:1|384|int8|html-v1+pdf-pypdf-v1|chunk1200"
+    c = "bge|onnx:bge:1|384|int8|html-v1+pdf-pypdf-v1+ft|chunk800"
+    assert sig_core(a) == sig_core(b) != sig_core(c)
+    assert sig_core(None) is None and sig_core("odd") == "odd"
+
+
+def test_target_index_with_failed_entries_is_stale_and_recopied(pair):
+    """armypubs on I: same ZIM, same sig, but 2 entries failed -> fewer chunks, errors>0."""
+    s = pair.source("alpha", "alpha")
+    ts = build_target(pair, s, fail_tags=("alpha3", "alpha5"))
+    t0, s0 = inspect_index(ts.index_dir), inspect_index(s.index_dir)
+    assert t0["state"] == "ready" and t0["sig"] == s0["sig"] and t0["zim_uuid"] == s0["zim_uuid"]
+    assert t0["chunks"] < s0["chunks"] and int(t0["errors"]) == 2 and int(s0["errors"]) == 0
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "copy" and it.index_bytes == s0["bytes"]       # charged to the budget
+    assert "stale target index" in it.note and f"chunks {t0['chunks']} != {s0['chunks']}" in it.note
+    assert "errors 2 != 0" in it.note and "recopy replaces it" in it.note
+    before = tree_hash(s.index_dir)
+    plan, code, _ = pair.clone()                                       # no --replace needed
+    assert code == 0 and by_id(plan, s.id).status == "copied"
+    assert tree_hash(ts.index_dir) == before
+    assert not [p for p in (pair.i.root / "index").iterdir() if p.name.startswith(".")]
+    plan2, code2, _ = pair.clone()
+    assert code2 == 0 and by_id(plan2, s.id).status == "up-to-date"
+
+
+def test_old_extractor_target_index_is_stale_and_recopied(pair):
+    s = pair.source("alpha", "alpha")
+    ts = build_target(pair, s, extractor="html-v1+pdf-pypdf-v0")
+    t0, s0 = inspect_index(ts.index_dir), inspect_index(s.index_dir)
+    assert t0["sig"] != s0["sig"] and t0["extractor"] == "html-v1+pdf-pypdf-v0"
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "copy" and "old extractor" in it.note
+    assert f"extractor html-v1+pdf-pypdf-v0 != {s0['extractor']}" in it.note
+    plan, code, _ = pair.clone()
+    assert code == 0 and by_id(plan, s.id).status == "copied"
+    t1 = inspect_index(ts.index_dir)
+    assert t1["sig"] == s0["sig"] and t1["extractor"] == s0["extractor"]
+    assert tree_hash(ts.index_dir) == tree_hash(s.index_dir)
+
+
+def test_bytes_only_difference_is_stale(pair):
+    import sqlite3
+    s = pair.source("alpha", "alpha")
+    pair.clone()
+    db = sqlite3.connect(str(pair.target_index(s.id) / "state.db"))
+    db.execute("INSERT INTO meta(k,v) VALUES('padding', ?)", ("x" * 200_000,))
+    db.commit()
+    db.close()
+    t0, s0 = inspect_index(pair.target_index(s.id)), inspect_index(s.index_dir)
+    assert t0["state"] == "ready" and t0["chunks"] == s0["chunks"] and t0["bytes"] > s0["bytes"]
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "copy" and f"bytes {t0['bytes']} != {s0['bytes']}" in it.note
+    assert "chunks" not in it.note and "errors" not in it.note
+    plan, code, _ = pair.clone()
+    assert code == 0 and by_id(plan, s.id).status == "copied"
+    assert inspect_index(pair.target_index(s.id))["bytes"] == s0["bytes"]
+
+
+def test_plan_output_says_why_each_stale_index_is_recopied(pair):
+    from prometheus_index.clone import format_plan
+    a = pair.source("alpha", "alpha")
+    b = pair.source("bravo", "bravo")
+    build_target(pair, a, fail_tags=("alpha1",))
+    pair.clone(only=[b.id])                          # bravo becomes a true copy
+    out = format_plan(pair.plan())
+    line_a = next(ln for ln in out.splitlines() if ln.startswith(a.id))
+    line_b = next(ln for ln in out.splitlines() if ln.startswith(b.id))
+    assert " copy " in line_a and "stale target index" in line_a and "errors 1 != 0" in line_a
+    assert "up-to-date" in line_b and "target already has this index" in line_b
+
+
+def test_model_change_still_needs_replace_not_stale(pair):
+    s = pair.source("alpha", "alpha")
+    from prometheus_index.embed import HashEmbedder
+    Run(Source_on(pair.i, s), "build", HashEmbedder({"dim": 16}), pair.i.settings,
+        Log(None, echo=False)).execute()
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "skip" and "--replace" in it.reason and "stale" not in it.note

@@ -147,7 +147,8 @@ def index_files(d: Path) -> list[Path]:
 
 
 def inspect_index(d: Path, deep: bool = False) -> dict:
-    """state: none | incomplete | corrupt | ready (+ uuid, sig, bytes, completed)."""
+    """state: none | incomplete | corrupt | ready (+ uuid, sig, bytes, completed, extractor,
+    errors, articles, chunks)."""
     out = {"state": "none", "bytes": 0}
     if not (d / "state.db").is_file():
         return out
@@ -157,7 +158,11 @@ def inspect_index(d: Path, deep: bool = False) -> dict:
         return {"state": "corrupt", "bytes": 0, "error": str(e)}
     try:
         out.update(sig=st.get("sig"), zim_uuid=st.get("zim_uuid"), zim_size=st.get("zim_size"),
-                   completed=st.get("completed"))
+                   completed=st.get("completed"), extractor=st.get("extractor"),
+                   errors=st.get("errors"))
+        arts, chunks = st.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(nrows),0) FROM articles").fetchone()
+        out.update(articles=int(arts), chunks=int(chunks))
         if st.get("run_state") != "idle" or st.get("completed") is None:
             out["state"] = "incomplete"
         else:
@@ -171,6 +176,43 @@ def inspect_index(d: Path, deep: bool = False) -> dict:
         st.close()
     out["bytes"] = sum(p.stat().st_size for p in index_files(d))
     return out
+
+
+# Fields that must match the source for a target index to count as up to date (BAC-251).
+# zim_uuid and sig are checked first; a sig/ZIM difference means "different settings"
+# (needs --replace). These catch a same-settings index whose result differs, e.g. one
+# built before a dependency fix (armypubs: 1237 AES PDFs failed, fewer chunks).
+STALE_FIELDS = ("extractor", "chunks", "bytes", "errors")
+
+
+def _norm(v):
+    if v is None or v == "":
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def stale_fields(src: dict, tgt: dict) -> list[str]:
+    """Why a ready target index with the same ZIM and sig is not a copy of the source.
+    Empty list = up to date. Each entry reads 'field target != source'."""
+    out = []
+    for k in STALE_FIELDS:
+        a, b = _norm(tgt.get(k)), _norm(src.get(k))
+        if a != b:
+            out.append(f"{k} {'missing' if a is None else a} != {'missing' if b is None else b}")
+    return out
+
+
+def sig_core(sig: str | None) -> str | None:
+    """The build signature without its extractor component (engine.config_signature is
+    model|fingerprint|dim|quant|extractor|chunkN). Equal cores with different sigs mean
+    the same model and settings with an older/newer extractor."""
+    if not sig:
+        return sig
+    parts = sig.split("|")
+    return "|".join(parts[:4] + parts[5:]) if len(parts) == 6 else sig
 
 
 def _fmt(n: int) -> str:
@@ -312,7 +354,24 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
         tidx = inspect_index(tsrc.index_dir, deep=o.deep)
         if (tidx["state"] == "ready" and tidx.get("zim_uuid") == s_uuid
                 and tidx.get("sig") == sidx.get("sig")):
-            it.action, it.reason, it.index_bytes = "up-to-date", "target already has this index", 0
+            stale = stale_fields(sidx, tidx)
+            if not stale:
+                it.action, it.reason, it.index_bytes = "up-to-date", "target already has this index", 0
+            else:
+                # same ZIM and settings but a different result: recopy through the normal
+                # staging + verify + atomic swap path (no --replace needed).
+                it.note = (it.note + "; " if it.note else "") + (
+                    "stale target index (target != source: " + "; ".join(stale)
+                    + "); recopy replaces it")
+        elif (tidx["state"] == "ready" and tidx.get("zim_uuid") == s_uuid
+                and sig_core(tidx.get("sig")) == sig_core(sidx.get("sig"))):
+            # same ZIM, model and chunking; only the extractor identity differs: an
+            # old-extractor index is stale, so recopy it (no --replace needed).
+            stale = stale_fields(sidx, tidx) or [
+                f"sig {tidx.get('sig')} != {sidx.get('sig')}"]
+            it.note = (it.note + "; " if it.note else "") + (
+                "stale target index, old extractor (target != source: " + "; ".join(stale)
+                + "); recopy replaces it")
         elif tidx["state"] == "ready" and not o.replace:
             it.action = "skip"
             it.reason = ("target already has a different finished index "
@@ -620,6 +679,8 @@ class Cloner:
                 problems.append(f"copied index is {r['state']}: {r.get('error', '')}")
             elif r.get("zim_uuid") != now.get("zim_uuid") or r.get("sig") != now.get("sig"):
                 problems.append("copied index metadata differs from the source")
+            elif stale_fields(now, r):
+                problems.append("copied index differs from the source: " + "; ".join(stale_fields(now, r)))
         return problems
 
     def _swap(self, d: Source):

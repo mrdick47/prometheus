@@ -54,3 +54,6 @@ skipped and flagged, priority preset filtering and order, standalone vs shared l
 budget, interrupted copy resumes (torn partial file too), verify repairs or refuses a corrupted
 copy, a damaged source is not propagated, unplugged target (exit 4) and resume after replug,
 pause/cancel/stop signal, locked source, `--plan` writes nothing, CLI summary and exit codes.
+Stale target index (BAC-251): same ZIM and sig but failed entries (fewer chunks, errors),
+old extractor, or a bytes-only difference is recopied without `--replace` and the plan says
+why; a model change still needs `--replace`.

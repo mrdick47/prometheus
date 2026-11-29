@@ -148,7 +148,7 @@ def index_files(d: Path) -> list[Path]:
 
 def inspect_index(d: Path, deep: bool = False) -> dict:
     """state: none | incomplete | corrupt | ready (+ uuid, sig, bytes, completed, extractor,
-    errors, articles, chunks)."""
+    errors, max_chunks, articles, chunks)."""
     out = {"state": "none", "bytes": 0}
     if not (d / "state.db").is_file():
         return out
@@ -159,11 +159,12 @@ def inspect_index(d: Path, deep: bool = False) -> dict:
     try:
         out.update(sig=st.get("sig"), zim_uuid=st.get("zim_uuid"), zim_size=st.get("zim_size"),
                    completed=st.get("completed"), extractor=st.get("extractor"),
-                   errors=st.get("errors"))
+                   errors=st.get("errors"), max_chunks=st.cap())
         arts, chunks = st.db.execute(
             "SELECT COUNT(*), COALESCE(SUM(nrows),0) FROM articles").fetchone()
         out.update(articles=int(arts), chunks=int(chunks))
-        if st.get("run_state") != "idle" or st.get("completed") is None:
+        if (st.get("run_state") != "idle" or st.get("completed") is None
+                or st.get("recap_state") == "running"):   # mid targeted re-embed (BAC-252)
             out["state"] = "incomplete"
         else:
             problems = st.verify_files(deep=deep)
@@ -182,7 +183,8 @@ def inspect_index(d: Path, deep: bool = False) -> dict:
 # zim_uuid and sig are checked first; a sig/ZIM difference means "different settings"
 # (needs --replace). These catch a same-settings index whose result differs, e.g. one
 # built before a dependency fix (armypubs: 1237 AES PDFs failed, fewer chunks).
-STALE_FIELDS = ("extractor", "chunks", "bytes", "errors")
+# max_chunks (BAC-252): an index built or re-embedded at another per-article cap.
+STALE_FIELDS = ("extractor", "max_chunks", "chunks", "bytes", "errors")
 
 
 def _norm(v):

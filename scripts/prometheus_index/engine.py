@@ -191,6 +191,31 @@ def swap_in(src: Source) -> None:
         rmtree_retry(old)
 
 
+def embed_chunks(emb: Embedder, texts: list[str], batch: int) -> np.ndarray:
+    """int8 vectors for texts, embedded in length-sorted batches (less padding)."""
+    if not texts:
+        return np.zeros((0, emb.dim), dtype=np.int8)
+    order = sorted(range(len(texts)), key=lambda k: len(texts[k]))
+    out = np.zeros((len(texts), emb.dim), dtype=np.int8)
+    for a in range(0, len(order), batch):
+        idx = order[a:a + batch]
+        out[idx] = quantize_int8(emb.embed([texts[k] for k in idx]))
+    return out
+
+
+def pack_pending(pending: list) -> tuple[np.ndarray, list]:
+    """[(path, hash, chunks, offsets)] -> (records with batch-local article index, articles)."""
+    n = sum(len(ts) for (_p, _h, ts, _o) in pending)
+    recs = np.zeros(n, dtype=REC_DTYPE)
+    arts, row = [], 0
+    for ai, (path, h, ts, offs) in enumerate(pending):
+        for ci, (s, e) in enumerate(offs):
+            recs[row + ci] = (ai, ci, s, e)
+        arts.append((path, h, row, len(ts)))
+        row += len(ts)
+    return recs, arts
+
+
 # -- the run -------------------------------------------------------------------
 class Run:
     def __init__(self, src: Source, mode: str, emb: Embedder, settings: dict, log: Log,
@@ -285,6 +310,7 @@ class Run:
                 store.set_many({"sig": sig, "model": emb.name, "dim": emb.dim, "quant": QUANT,
                                 "extractor": self.extractor,
                                 "chunk_max_bytes": extract.CHUNK_MAX_BYTES,
+                                "max_chunks": extract.MAX_CHUNKS_PER_ARTICLE,
                                 "source": src.id, "zim_filename": src.zim.name,
                                 "created": time.time()})
             return {**res, **self._index(store, lock, target, sig)}
@@ -331,6 +357,10 @@ class Run:
         total = arc.all_entry_count
         get_entry = entry_getter(arc)
         consec_err = 0
+        cap_now = extract.MAX_CHUNKS_PER_ARTICLE
+        old_cap = store.cap()
+        # Articles that filled the index's smaller cap are re-embedded even when unchanged.
+        recheck = old_cap < cap_now
 
         # Fast path: unchanged source and finished index.
         if (self.mode == "update" and store.get("run_state") == "idle"
@@ -338,12 +368,18 @@ class Run:
                 and store.get("zim_size") == str(zim_id["zim_size"])
                 and store.get("completed") is not None
                 and int(store.get("errors", "0") or 0) == 0):
+            if recheck or store.get("recap_state") == "running":
+                return self._recap(store, lock, arc)
             log.info(f"{src.label}: up to date (same ZIM {zim_id['zim_uuid']}), nothing to embed")
             return {"status": "up-to-date", **store.stats()}
 
         same_zim = store.get("run_zim") == zim_id["zim_uuid"]
         cursor, resumed = store.begin_run(resume_ok=same_zim)
         store.set_many({"run_zim": zim_id["zim_uuid"]})
+        if not resumed:
+            # Only a run that started under this cap may record it at the end; a run resumed
+            # from older code keeps the old cap, so status keeps flagging what it truncated.
+            store.set_many({"run_max_chunks": cap_now})
         if resumed:
             log.info(f"{src.label}: resuming at entry {cursor + 1}/{total}")
         else:
@@ -368,21 +404,8 @@ class Run:
         def flush(i: int):
             nonlocal pending, seen, pend_chunks
             texts = [t for (_p, _h, ts, _o) in pending for t in ts]
-            vecs = np.zeros((0, emb.dim), dtype=np.int8)
-            if texts:
-                order = sorted(range(len(texts)), key=lambda k: len(texts[k]))
-                out = np.zeros((len(texts), emb.dim), dtype=np.int8)
-                for a in range(0, len(order), self.batch):
-                    idx = order[a:a + self.batch]
-                    out[idx] = quantize_int8(emb.embed([texts[k] for k in idx]))
-                vecs = out
-            recs = np.zeros(len(texts), dtype=REC_DTYPE)
-            arts, row = [], 0
-            for ai, (path, h, ts, offs) in enumerate(pending):
-                for ci, (s, e) in enumerate(offs):
-                    recs[row + ci] = (ai, ci, s, e)
-                arts.append((path, h, row, len(ts)))
-                row += len(ts)
+            vecs = embed_chunks(emb, texts, self.batch)
+            recs, arts = pack_pending(pending)
             store.checkpoint(vecs, recs, arts, seen, i, extra_meta={"state_note": "checkpoint"})
             self.checkpoints += 1
             pending, seen, pend_chunks = [], [], 0
@@ -440,7 +463,7 @@ class Run:
                 raw = extract.sidecar_raw(arc, self.layout, path, mt, content)
                 h = extract.article_hash(content, raw)
                 row = store.article_by_path(path)
-                if row and row[1] == h:
+                if row and row[1] == h and not (recheck and (row[4] or 0) >= old_cap):
                     seen.append(row[0])
                     counters["unchanged"] += 1
                     if len(seen) >= 20000:
@@ -452,7 +475,7 @@ class Run:
                 if mt.startswith("application/pdf") and len(tb) < self.min_pdf:
                     counters["needs_ocr_pdfs"] += 1
                     log.warn(f"{src.id}: {path}: no text layer (needs OCR), recorded without chunks")
-                offs = extract.chunk_offsets(tb)
+                offs = extract.chunk_offsets(tb, max_chunks=cap_now)
                 chunks = [tb[s:e].decode("utf-8") for s, e in offs]
                 pending.append((path, h, chunks, offs))
                 pend_chunks += len(chunks)
@@ -470,7 +493,10 @@ class Run:
             if pend_chunks >= self.ck_chunks:
                 flush(i)
         flush(total - 1 if total else -1)
-        deleted = store.finish_run({**{k: str(v) for k, v in zim_id.items()},
+        cap_meta = ({"max_chunks": cap_now} if store.get("run_max_chunks") == str(cap_now)
+                    else {})
+        deleted = store.finish_run({**{k: str(v) for k, v in zim_id.items()}, **cap_meta,
+                                    "recap_state": "",
                                     "completed": time.time(),
                                     "skipped_nontext": counters["skipped_nontext"],
                                     "needs_ocr_pdfs": counters["needs_ocr_pdfs"],
@@ -486,3 +512,114 @@ class Run:
             log.info(f"{src.label}: rebuild swapped in")
         self._job("done", entry=total - 1, total=total, counters=counters)
         return {"status": "ok", "removed": deleted, **counters, **stats}
+
+    # ------------------------------------------------------------------
+    def _recap(self, store: IndexStore, lock: SourceLock, arc) -> dict:
+        """Targeted re-embed (BAC-252): only articles that filled the index's smaller chunk
+        cap, read by path from the same ZIM; everything else is left untouched.
+
+        Crash-safe like a normal run: each checkpoint is one transaction (new segment +
+        article rows), re-embedded articles move to a new generation so a resumed recap
+        skips them, and the cap is recorded only by the final transaction (finish_recap).
+        Queries stay consistent throughout (old rows of a re-embedded article go dead).
+        """
+        src, log, emb = self.src, self.log, self.emb
+        cap_now = extract.MAX_CHUNKS_PER_ARTICLE
+        old_cap = store.cap()
+        if store.get("recap_state") != "running":
+            store.set_many({"run_gen": int(store.get("run_gen", "0")) + 1,
+                            "recap_state": "running", "recap_from": old_cap,
+                            "recap_to": cap_now, "recap_started": time.time()})
+            resumed = False
+        else:
+            resumed = True
+        todo = store.stuck_articles(cap_now)
+        total = len(todo)
+        log.info(f"{src.label}: {'resuming ' if resumed else ''}targeted re-embed of {total} "
+                 f"article(s) truncated at the old cap {old_cap} (new cap {cap_now})")
+        counters = {"embedded_articles": 0, "unchanged": 0, "skipped_nontext": 0,
+                    "errors": 0, "needs_ocr_pdfs": 0, "recap_articles": total}
+        pending: list = []
+        pend_chunks = 0
+        t_start = time.time()
+
+        def flush(i: int):
+            nonlocal pending, pend_chunks
+            if pending:
+                texts = [t for (_p, _h, ts, _o) in pending for t in ts]
+                recs, arts = pack_pending(pending)
+                store.checkpoint(embed_chunks(emb, texts, self.batch), recs, arts, [], -1,
+                                 extra_meta={"state_note": "recap checkpoint"})
+                self.checkpoints += 1
+            pending, pend_chunks = [], 0
+            lock.heartbeat()
+            el = max(time.time() - t_start, 1e-6)
+            self._job("running", entry=i, total=total, counters=dict(counters),
+                      eta_sec=(total - i - 1) * el / (i + 1) if i >= 0 else None)
+            if self.crash_after is not None and self.checkpoints >= self.crash_after:
+                raise SimulatedCrash()
+
+        def control(i: int):
+            if self.stopper.flag:
+                flush(i)
+                raise Interrupted()
+            ctl = self._poll_control()
+            if ctl and ctl.startswith("cancel"):
+                flush(i)
+                raise Cancelled(discard=False)   # committed re-embeds are kept either way
+            if ctl == "pause":
+                flush(i)
+                self._job("paused", entry=i, total=total)
+                while True:
+                    time.sleep(1.0)
+                    lock.heartbeat()
+                    if self.stopper.flag:
+                        raise Interrupted()
+                    c2 = self._poll_control()
+                    if c2 is None:
+                        return
+                    if c2.startswith("cancel"):
+                        raise Cancelled(discard=False)
+
+        last_ctl = 0.0
+        for i, (_aid, path) in enumerate(todo):
+            if time.time() - last_ctl >= 1.0 or self.stopper.flag:
+                last_ctl = time.time()
+                control(i - 1)
+            try:
+                item = arc.get_entry_by_path(path).get_item()
+                mt = item.mimetype
+                content = bytes(item.content)
+                raw = extract.sidecar_raw(arc, self.layout, path, mt, content)
+                h = extract.article_hash(content, raw)
+                text = (extract.entry_to_text(mt, content) if raw is None
+                        else extract.sidecar_text(self.layout, content, raw))
+                tb = text.encode("utf-8")
+                offs = extract.chunk_offsets(tb, max_chunks=cap_now)
+                chunks = [tb[s:e].decode("utf-8") for s, e in offs]
+                pending.append((path, h, chunks, offs))
+                pend_chunks += len(chunks)
+                counters["embedded_articles"] += 1
+            except (SimulatedCrash, Interrupted, Cancelled):
+                raise
+            except Exception as ex:
+                counters["errors"] += 1
+                log.warn(f"{src.id}: recap {path}: {type(ex).__name__}: {ex}")
+                continue
+            if pend_chunks >= self.ck_chunks:
+                flush(i)
+        flush(total - 1)
+        if counters["errors"]:
+            # Leave recap_state=running and the old cap: status keeps flagging the index and
+            # the next update retries only what is still truncated.
+            log.warn(f"{src.label}: recap left {counters['errors']} article(s) truncated; "
+                     f"rerun index update {src.id}")
+            self._job("done", entry=total - 1, total=total, counters=counters)
+            return {"status": "partial", **counters, **store.stats()}
+        store.finish_recap(cap_now)
+        stats = store.stats()
+        log.info(f"{src.label}: recap done. {counters['embedded_articles']} re-embedded; "
+                 f"cap {old_cap} -> {cap_now}; {stats['articles']} articles / "
+                 f"{stats['chunks']} chunks")
+        self._job("done", entry=total - 1, total=total, counters=counters)
+        return {"status": "ok", "recap": True, "removed": 0, **counters, **stats}

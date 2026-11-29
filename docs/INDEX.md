@@ -14,8 +14,8 @@ scripts\index.ps1 build|update|rebuild|verify|status <source|all>  (Windows)
 | `index build <source\|all>` | Build from scratch. `all` means every eligible source with no finished index. Resumes a partial build. |
 | `index update <source\|all>` | Incremental. Unchanged ZIM = instant no-op. Changed ZIM = only new/changed articles are embedded, deleted ones are dropped. |
 | `index rebuild <source\|all>` | Rebuild into `index/.<source>.rebuild/` and swap it in only when finished. A failed or interrupted rebuild leaves the old index working and resumes next run. |
-| `index verify <source\|all> [--deep] [--samples N]` | Per index: sqlite check, segment sizes (and `--deep` SHA-256), orphan/missing files, ZIM still matches (sampled article hashes), self-retrieval through the offsets. Reports `corrupt`, `stale`, `model-mismatch`, `building`, `missing`, `orphaned`. Exit 1 only for corrupt/failed indexes. |
-| `index status` | Table: source, drive, state (`none`, `up to date`, `stale`, `building`, `failed`, `model-mismatch`, `orphaned`), size, model, quantization, build date, articles, chunks. |
+| `index verify <source\|all> [--deep] [--samples N]` | Per index: sqlite check, segment sizes (and `--deep` SHA-256), orphan/missing files, ZIM still matches (sampled article hashes), self-retrieval through the offsets. Reports `corrupt`, `stale`, `cap-stale`, `model-mismatch`, `building`, `missing`, `orphaned`. Exit 1 only for corrupt/failed indexes. |
+| `index status` | Table: source, drive, state (`none`, `up to date`, `stale`, `cap-stale`, `building`, `failed`, `model-mismatch`, `orphaned`), size, model, quantization, build date, articles, chunks. |
 | `index query "text" [-k 5]` | Search all indexes on connected drives; prints source, title, article path and byte offsets, and the text read back from the ZIM. |
 | `index remove <source> [--yes]` | Delete one source's index (asks first). |
 | `index pause\|resume\|cancel <source> [--discard]` | Control a running job from another shell (see below). |
@@ -35,6 +35,18 @@ they stay queued), `--priority low|normal` (low is the default),
   are skipped). Do this on a GPU host.
 * After a ZIM is replaced by the updater: `scripts/index update <source>`. An
   article is re-embedded only when the SHA-256 of its ZIM content changed.
+* Per-article chunk cap (BAC-252): an article is indexed up to
+  `extract.MAX_CHUNKS_PER_ARTICLE` = 32768 chunks (about 39 MB of text, a safety limit
+  above the longest real article). The cap is recorded in each index (`max_chunks`
+  meta; indexes from before BAC-252 have none and count as 256). When an index was
+  built at a smaller cap and some articles filled it, `status`/`verify` show
+  `cap-stale` with the number of truncated articles. `scripts/index update <source>`
+  on the same ZIM then does a **targeted re-embed**: it reads only those articles by
+  path, re-embeds them at the new cap and leaves every other article untouched (no
+  full scan, no rebuild). Each checkpoint is one transaction; re-embedded articles move
+  to a new generation so a crashed or paused run resumes with only what is left; the
+  new cap is recorded by the final transaction. Until then `index clone` treats the
+  index as incomplete. A full-scan `update` (new ZIM) or `rebuild` lifts the cap too.
 * New embedding model, new chunking/extractor version or quantization change:
   `status` shows `model-mismatch`; run `scripts/index rebuild all`.
 
@@ -60,7 +72,8 @@ about 130 MB) in `models/embed/bge-small-en-v1.5/` (`embed.json`, `model.onnx`,
 `tokenizer.json`). It fits an RTX 4070 Ti SUPER 16 GB with huge headroom and
 also runs on CPU. CUDA is used through onnxruntime when available, otherwise the
 CPU provider. fp32 is used on both so vectors do not depend on the device.
-Size per chunk: 384 B vector + 16 B record (no HNSW graph: search is a
+Search returns at most 2 hits per article, so one long book cannot fill the
+result list. Size per chunk: 384 B vector + 16 B record (no HNSW graph: search is a
 brute-force int8 scan, which is fine up to a few million chunks per source; add
 an ANN structure or binary quantization + rerank before the largest sources).
 
@@ -145,8 +158,8 @@ not stale index):
    preset order; one that does not fit is `excluded` with the numbers, and the rest
    are still tried.
 5. **Existing target index.** `up-to-date` only when it has the same ZIM and config
-   signature **and** the same extractor identity (e.g. `html-v1+pdf-pypdf-v1+ft`), chunk
-   count, total index bytes and recorded build errors as the source (BAC-251). If any of
+   signature **and** the same extractor identity (e.g. `html-v1+pdf-pypdf-v1+ft`),
+   per-article chunk cap (`max_chunks`, BAC-252), chunk count, total index bytes and recorded build errors as the source (BAC-251). If any of
    those differ, or only the extractor part of the signature differs (an old-extractor
    build), the target index is **stale**: it is recopied through the normal staging,
    verify and atomic swap path without `--replace`, and the plan's WHY column lists each

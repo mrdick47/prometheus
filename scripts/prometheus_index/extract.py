@@ -21,7 +21,12 @@ EXTRACTOR_VERSION = "html-v1+pdf-pypdf-v1" + (
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 CHUNK_MAX_BYTES = 1200
 CHUNK_MIN_BYTES = 24
-MAX_CHUNKS_PER_ARTICLE = 256
+# Per-article chunk cap (BAC-252). 32768 x 1200 B is ~39 MB of text: a safety limit for
+# pathological entries, above the longest real article (a 24,192-chunk Gutenberg book).
+# The cap an index was built with is recorded in its meta ("max_chunks"); indexes from
+# before BAC-252 have none and were built at LEGACY_MAX_CHUNKS.
+MAX_CHUNKS_PER_ARTICLE = 32768
+LEGACY_MAX_CHUNKS = 256
 
 _SKIP = {"script", "style", "noscript", "svg", "head", "template", "nav", "footer"}
 _BLOCK = {

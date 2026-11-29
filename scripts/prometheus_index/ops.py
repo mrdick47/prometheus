@@ -34,7 +34,8 @@ def _ts(v):
 
 
 def classify(src: Source, sig: str | None) -> tuple[str, dict]:
-    """State of one source's index: none | up to date | stale | building | failed | model-mismatch."""
+    """State of one source's index: none | up to date | stale | cap-stale | building | failed |
+    model-mismatch."""
     d = src.index_dir
     info: dict = {}
     if src.rebuild_dir.is_dir():
@@ -57,6 +58,13 @@ def classify(src: Source, sig: str | None) -> tuple[str, dict]:
             return "model-mismatch", info
         if (st.get("zim_uuid") != _zim_uuid(src.zim)) or st.get("zim_size") != str(src.zim.stat().st_size):
             return "stale", info
+        info["max_chunks"] = st.cap()
+        stuck = st.stuck_articles(extract.MAX_CHUNKS_PER_ARTICLE)
+        if stuck or st.get("recap_state") == "running":
+            # Built at a smaller per-article cap and some articles filled it (BAC-252):
+            # `index update` re-embeds only those articles.
+            info["cap_stuck"] = len(stuck)
+            return "cap-stale", info
         return "up to date", info
     finally:
         st.close()
@@ -85,6 +93,9 @@ def status(drives, settings, emb_sig: str | None, allow_unverified=False, as_jso
                 state = "none (unverified)"
         elif s.reason:
             note = s.reason
+        if state == "cap-stale":
+            note = (f"{info.get('cap_stuck', 0)} article(s) truncated at cap "
+                    f"{info.get('max_chunks')}; run index update {s.id}")
         rows.append({"source": s.id, "drive": str(s.drive), "state": state,
                      "size": st.get("bytes", 0), "model": info.get("model") or "-",
                      "quant": info.get("quant") or "-", "built": _ts(info.get("completed")),
@@ -125,6 +136,9 @@ def verify_source(src: Source, emb_sig: str | None, deep=False, samples=5, emb: 
         problems += st.verify_files(deep=deep)
         if state == "stale":
             notes.append("source ZIM changed since the index was built; run update")
+        if state == "cap-stale":
+            notes.append(f"{info.get('cap_stuck', 0)} article(s) truncated at the old per-article "
+                         f"cap {info.get('max_chunks')}; run index update (re-embeds only those)")
         if state == "model-mismatch":
             notes.append("index was built with a different model/settings; run rebuild")
         if state == "building":

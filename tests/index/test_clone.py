@@ -707,3 +707,45 @@ def test_model_change_still_needs_replace_not_stale(pair):
         Log(None, echo=False)).execute()
     it = by_id(pair.plan(), s.id)
     assert it.action == "skip" and "--replace" in it.reason and "stale" not in it.note
+
+
+# ---- BAC-252: a target index at another per-article chunk cap is stale ---------------
+def test_stale_fields_include_max_chunks():
+    from prometheus_index.clone import stale_fields
+    src = {"extractor": "x", "max_chunks": 32768, "chunks": 10, "bytes": 5, "errors": "0"}
+    assert stale_fields(src, {**src, "max_chunks": "256"}) == ["max_chunks 256 != 32768"]
+
+
+def test_target_index_at_old_cap_is_stale_and_recopied(pair, monkeypatch):
+    from prometheus_index import extract
+    s = pair.source("alpha", "alpha")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(extract, "MAX_CHUNKS_PER_ARTICLE", 1)
+        ts = build_target(pair, s)
+    t0, s0 = inspect_index(ts.index_dir), inspect_index(s.index_dir)
+    assert t0["sig"] == s0["sig"] and t0["max_chunks"] == 1 and s0["max_chunks"] == 32768
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "copy" and "max_chunks 1 != 32768" in it.note
+    plan, code, _ = pair.clone()
+    assert code == 0 and by_id(plan, s.id).status == "copied"
+    assert inspect_index(ts.index_dir)["max_chunks"] == 32768
+    assert tree_hash(ts.index_dir) == tree_hash(s.index_dir)
+
+
+def test_cap_only_difference_is_stale(pair):
+    """Same chunks and rows, only the recorded cap differs (e.g. the source was recapped
+    and nothing grew): still recopied so I: carries the new cap."""
+    import sqlite3
+    s = pair.source("alpha", "alpha")
+    pair.clone()
+    db = sqlite3.connect(str(pair.target_index(s.id) / "state.db"))
+    db.execute("DELETE FROM meta WHERE k='max_chunks'")       # legacy target = cap 256
+    db.commit()
+    db.close()
+    t0 = inspect_index(pair.target_index(s.id))
+    assert t0["max_chunks"] == 256
+    it = by_id(pair.plan(), s.id)
+    assert it.action == "copy" and "max_chunks 256 != 32768" in it.note
+    plan, code, _ = pair.clone()
+    assert code == 0 and by_id(plan, s.id).status == "copied"
+    assert inspect_index(pair.target_index(s.id))["max_chunks"] == 32768

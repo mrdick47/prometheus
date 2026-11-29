@@ -189,6 +189,49 @@ class IndexStore:
                        "run_started": time.time()})
         return -1, False
 
+    # -- chunk cap (BAC-252) -----------------------------------------------
+    def cap(self) -> int:
+        """Per-article chunk cap this index was built with (pre-BAC-252 indexes: 256)."""
+        from .extract import LEGACY_MAX_CHUNKS
+        try:
+            return int(self.get("max_chunks") or LEGACY_MAX_CHUNKS)
+        except ValueError:
+            return LEGACY_MAX_CHUNKS
+
+    def stuck_articles(self, cap_now: int, limit: int | None = None) -> list[tuple[int, str]]:
+        """[(id, path)] of articles truncated at this index's (smaller) cap that still need
+        re-embedding at cap_now. During an interrupted recap, articles it already
+        re-embedded carry the current run_gen and are excluded."""
+        old = self.cap()
+        if old >= cap_now:
+            return []
+        q = "SELECT id, path FROM articles WHERE nrows >= ?"
+        args: list = [old]
+        if self.get("recap_state") == "running":
+            q += " AND gen < ?"
+            args.append(int(self.get("run_gen", "0")))
+        q += " ORDER BY id"
+        if limit:
+            q += f" LIMIT {int(limit)}"
+        return [(int(a), p) for a, p in self.db.execute(q, args)]
+
+    def finish_recap(self, cap_now: int, extra_meta: dict | None = None) -> None:
+        """Atomically end a targeted re-embed: every article joins the current generation
+        (so a later finish_run deletes nothing it shouldn't) and the new cap is recorded."""
+        gen = int(self.get("run_gen", "0"))
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("UPDATE articles SET gen=?", (gen,))
+            kv = {"max_chunks": str(cap_now), "run_max_chunks": str(cap_now),
+                  "recap_state": "", "recapped": str(time.time())}
+            kv.update({k: str(v) for k, v in (extra_meta or {}).items()})
+            for k, v in kv.items():
+                self.db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, v))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise
+
     # -- reads ------------------------------------------------------------
     def stats(self) -> dict:
         arts, alive_rows = self.db.execute(
@@ -214,10 +257,12 @@ class IndexStore:
             recs = np.memmap(rp, dtype=REC_DTYPE, mode="r", shape=(rows,))
             yield seg, vecs, recs
 
-    def search(self, qvec: np.ndarray, k: int = 5) -> list[dict]:
-        """Brute-force int8 dot product, skipping dead rows. qvec: float32 normalised."""
+    def search(self, qvec: np.ndarray, k: int = 5, per_article: int = 2) -> list[dict]:
+        """Brute-force int8 dot product, skipping dead rows. qvec: float32 normalised.
+        At most ``per_article`` hits come from one article, so one long book cannot fill
+        the whole result list (BAC-252)."""
         cands: list[tuple[float, int, int]] = []  # score, seg, row
-        want = max(k * 4, 32)
+        want = max(k * 16, 256)  # headroom for the per-article limit
         recmap = {}
         for seg, vecs, recs in self.iter_segments():
             recmap[seg] = recs
@@ -230,6 +275,7 @@ class IndexStore:
         cands.sort(key=lambda t: -t[0])
         out = []
         seen = set()
+        per_path: dict = {}
         for score, seg, row in cands:
             rec = recmap[seg][row]
             art = self.article_by_id(int(rec["art"]))
@@ -238,7 +284,10 @@ class IndexStore:
             key = (art[0], int(rec["start"]))
             if key in seen:
                 continue
+            if per_article and per_path.get(art[0], 0) >= per_article:
+                continue
             seen.add(key)
+            per_path[art[0]] = per_path.get(art[0], 0) + 1
             out.append({"score": score, "path": art[0], "hash": art[1], "seg": seg, "row": row,
                         "start": int(rec["start"]), "end": int(rec["end"])})
             if len(out) >= k:

@@ -57,3 +57,10 @@ pause/cancel/stop signal, locked source, `--plan` writes nothing, CLI summary an
 Stale target index (BAC-251): same ZIM and sig but failed entries (fewer chunks, errors),
 old extractor, or a bytes-only difference is recopied without `--replace` and the plan says
 why; a model change still needs `--replace`.
+
+Chunk cap (BAC-252, `tests/index/test_cap.py`): the 32768 cap is recorded per index (legacy
+indexes read as 256); an index whose articles filled a smaller cap is `cap-stale` in status
+and verify; `update` on the same ZIM re-embeds only those articles (others keep their rows),
+resumes after a crash with only what is left and matches an uninterrupted run; a full-scan
+update lifts the cap too; search returns at most 2 hits per article. In `test_clone.py`, a
+target index at another cap (or only a different recorded cap) is stale and recopied.

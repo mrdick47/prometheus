@@ -144,9 +144,15 @@ not stale index):
    (space held by a half-finished earlier clone counts as free). Sources are fitted in
    preset order; one that does not fit is `excluded` with the numbers, and the rest
    are still tried.
-5. **Existing target index.** Identical (same ZIM and config signature) = `up-to-date`.
-   A different finished index is left alone unless `--replace`. A partial, failed or
-   corrupt target index is replaced.
+5. **Existing target index.** `up-to-date` only when it has the same ZIM and config
+   signature **and** the same extractor identity (e.g. `html-v1+pdf-pypdf-v1+ft`), chunk
+   count, total index bytes and recorded build errors as the source (BAC-251). If any of
+   those differ, or only the extractor part of the signature differs (an old-extractor
+   build), the target index is **stale**: it is recopied through the normal staging,
+   verify and atomic swap path without `--replace`, and the plan's WHY column lists each
+   field as `target != source` (e.g. `chunks 288387 != 291751; errors 1237 != 0`).
+   An index built with a different model or chunking is left alone unless `--replace`.
+   A partial, failed or corrupt target index is replaced.
 
 How a copy stays safe:
 

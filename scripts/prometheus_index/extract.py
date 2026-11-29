@@ -163,3 +163,136 @@ def chunk_offsets(text_bytes: bytes, max_bytes: int = CHUNK_MAX_BYTES,
             out.append((pos, e))
         pos = max(end, pos + 1)
     return out
+
+
+# -- SPA-style ZIMs (BAC-250) ---------------------------------------------------
+# Some openZIM scrapers ship a JavaScript app: every front article is a tiny
+# meta-refresh stub into index.html#/..., and the real text lives in a JSON
+# sidecar entry. html-v1 sees an empty <body>, so those sources index nothing.
+# For a recognised layout the indexer reads the sidecar instead and keeps the
+# stub's path, so hits still open the right page in Kiwix. Only sources with
+# such a layout carry the "+spa-v1-<layout>" extractor suffix, so every other
+# index keeps its identity and needs no rebuild.
+SPA_VERSION = "spa-v1"
+_REFRESH = re.compile(rb"<meta[^>]+http-equiv=[\"']?refresh", re.I)
+_TITLE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+_MT_PAGE = re.compile(r"index/page_(\d+)")
+_YT_PAGE = re.compile(r"index/([^/]+)")
+
+
+def _metadata(arc, key: str) -> str:
+    try:
+        if key in arc.metadata_keys:
+            return bytes(arc.get_metadata(key)).decode("utf-8", "replace")
+    except Exception:
+        pass
+    return ""
+
+
+def _has(arc, path: str) -> bool:
+    try:
+        return bool(arc.has_entry_by_path(path))
+    except Exception:
+        return False
+
+
+def zim_layout(arc) -> str | None:
+    """'mindtouch' (LibreTexts), 'youtube' (youtube2zim) or None for ordinary ZIMs."""
+    scraper = _metadata(arc, "Scraper").lower()
+    if scraper.startswith("mindtouch2zim") and _has(arc, "content/shared.json"):
+        return "mindtouch"
+    if scraper.startswith("youtube2zim") and _has(arc, "channel.json"):
+        return "youtube"
+    return None
+
+
+def extractor_id(layout: str | None) -> str:
+    return EXTRACTOR_VERSION + (f"+{SPA_VERSION}-{layout}" if layout else "")
+
+
+def is_refresh_stub(content: bytes) -> bool:
+    return len(content) < 4096 and bool(_REFRESH.search(content))
+
+
+def _read(arc, path: str) -> bytes | None:
+    try:
+        e = arc.get_entry_by_path(path)
+        if e.is_redirect:
+            e = e.get_redirect_entry()
+        return bytes(e.get_item().content)
+    except Exception:
+        return None
+
+
+def _stub_title(content: bytes) -> str:
+    m = _TITLE.search(decode_bytes(content))
+    return html_to_text(m.group(1).encode("utf-8")) if m else ""
+
+
+def _join(*parts: str) -> str:
+    return _normalize("\n\n".join(p for p in parts if p and p.strip()))
+
+
+def _youtube_text(meta: dict) -> str:
+    chapters = [c.get("title", "") for c in meta.get("chapterList") or []
+                if c.get("title") and not c["title"].startswith("<Untitled")]
+    videos = [v.get("title", "") for v in meta.get("videos") or [] if isinstance(v, dict)]
+    return _join(meta.get("title") or "", meta.get("description") or "",
+                 ("Chapters:\n" + "\n".join(chapters)) if chapters else "",
+                 ("Videos:\n" + "\n".join(videos)) if videos else "")
+
+
+def _sidecar_path(layout: str, path: str, arc) -> str | None:
+    if layout == "mindtouch":
+        m = _MT_PAGE.fullmatch(path)
+        return f"content/page_content_{m.group(1)}.json" if m else None
+    if layout == "youtube":
+        m = _YT_PAGE.fullmatch(path)
+        if not m:
+            return None
+        for cand in (f"videos/{m.group(1)}.json", f"playlists/{m.group(1)}.json"):
+            if _has(arc, cand):
+                return cand
+    return None
+
+
+def sidecar_raw(arc, layout: str | None, path: str, mimetype: str, content: bytes) -> bytes | None:
+    """Raw JSON sidecar for a stub article of a known SPA layout, else None (cheap: no parsing)."""
+    if not layout or mimetype.split(";")[0].strip().lower() not in ("text/html", "application/xhtml+xml"):
+        return None
+    if not is_refresh_stub(content):
+        return None
+    sp = _sidecar_path(layout, path, arc)
+    return _read(arc, sp) if sp else None
+
+
+def sidecar_text(layout: str, content: bytes, raw: bytes) -> str:
+    import json
+    title = _stub_title(content)
+    try:
+        meta = json.loads(decode_bytes(raw))
+    except ValueError:
+        return title
+    if not isinstance(meta, dict):
+        return title
+    if layout == "mindtouch":
+        body = meta.get("htmlBody") or ""
+        return _join(title, html_to_text(body.encode("utf-8")))
+    if layout == "youtube":
+        return _youtube_text(meta) or title
+    return title
+
+
+def article_hash(content: bytes, raw: bytes | None) -> str:
+    """Content hash that detects changes; covers the sidecar so a JSON edit re-embeds the page."""
+    import hashlib
+    return hashlib.sha256(content if raw is None else content + b"\0" + raw).hexdigest()[:32]
+
+
+def article_text(arc, layout: str | None, path: str, mimetype: str,
+                 content: bytes) -> tuple[str, str]:
+    """(text, hash) for one entry. Search and verify must use this, not entry_to_text,
+    so stored offsets line up with the text that was indexed."""
+    raw = sidecar_raw(arc, layout, path, mimetype, content)
+    text = entry_to_text(mimetype, content) if raw is None else sidecar_text(layout, content, raw)
+    return text, article_hash(content, raw)

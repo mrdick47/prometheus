@@ -19,17 +19,67 @@ CMDS = ["build", "update", "rebuild", "verify", "status", "remove", "query", "pa
         "resume", "cancel", "jobs", "fetch-model", "clone"]
 
 
-def set_low_priority() -> None:
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+POSIX_LOW_NICE = 19
+# Long-running commands that honour --priority low (BAC-254: clone and verify were missing).
+LOW_PRIORITY_CMDS = ("build", "update", "rebuild", "verify", "clone")
+
+
+def _windows_below_normal(k32=None, last_error=None) -> tuple[bool, str]:
+    """Put this process in BELOW_NORMAL_PRIORITY_CLASS. Returns (ok, detail).
+
+    BAC-254: the old call used ctypes.windll without prototypes, so GetCurrentProcess()'s
+    pseudo-handle (-1) came back as a 32-bit int and reached SetPriorityClass as
+    0x00000000FFFFFFFF on 64-bit Windows: an invalid handle. The call returned FALSE and
+    nothing checked it. Declaring HANDLE/DWORD/BOOL prototypes passes the full handle, and
+    the result is checked and read back with GetPriorityClass. Child processes inherit the
+    class (CreateProcess passes BELOW_NORMAL on unless the child asks otherwise)."""
+    import ctypes
+    if k32 is None:
+        from ctypes import wintypes
+        # a private WinDLL instance, so these prototypes do not leak into ctypes.windll
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetCurrentProcess.argtypes = []
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.GetPriorityClass.restype = wintypes.DWORD
+        k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+        last_error = ctypes.get_last_error
+    h = k32.GetCurrentProcess()
+    if not k32.SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS):
+        return False, f"SetPriorityClass failed (Windows error {last_error() if last_error else '?'})"
+    got = k32.GetPriorityClass(h)
+    if got != BELOW_NORMAL_PRIORITY_CLASS:
+        return False, f"priority class is 0x{got:X} after SetPriorityClass, not BelowNormal"
+    return True, "BelowNormal"
+
+
+def _posix_nice(nice=None) -> tuple[bool, str]:
+    """Raise this process's nice value to POSIX_LOW_NICE (inherited by children)."""
+    nice = nice or os.nice
+    cur = nice(0)
+    if cur < POSIX_LOW_NICE:
+        cur = nice(POSIX_LOW_NICE - cur)
+    return True, f"nice {cur}"
+
+
+def set_low_priority(log: Log | None = None, platform: str | None = None) -> str | None:
+    """Lower CPU priority for this process and its children. Returns what was applied
+    ("BelowNormal" / "nice 19"), or None after logging a warning: never fails silently."""
+    platform = platform or os.name
     try:
-        if os.name == "nt":
-            import ctypes
-            BELOW_NORMAL = 0x00004000
-            ctypes.windll.kernel32.SetPriorityClass(
-                ctypes.windll.kernel32.GetCurrentProcess(), BELOW_NORMAL)
-        else:
-            os.nice(19)
-    except Exception:
-        pass
+        ok, detail = _windows_below_normal() if platform == "nt" else _posix_nice()
+    except Exception as ex:  # e.g. no kernel32 / os.nice unsupported
+        ok, detail = False, f"{type(ex).__name__}: {ex}"
+    if ok:
+        return detail
+    msg = f"--priority low could not be applied ({detail}); running at normal priority"
+    if log is not None:
+        log.warn(msg)
+    if log is None or not log.echo:
+        print(f"warning: {msg}", file=sys.stderr)
+    return None
 
 
 def parser() -> argparse.ArgumentParser:
@@ -109,6 +159,15 @@ def main(argv: list[str] | None = None) -> int:
             and not a.no_log_file:
         log_path = root / "run" / "logs" / "index" / f"{time.strftime('%Y%m%d-%H%M%S')}-{cmd}.log"
     log = Log(log_path)
+    if cmd == "clone" and echo_json:
+        log.echo = False   # clone --json keeps stdout pure JSON (run_cli does the same)
+    if cmd in LOW_PRIORITY_CMDS:
+        if a.priority == "low":
+            applied = set_low_priority(log)
+            if applied:
+                log.info(f"priority: {applied} (--priority low)")
+        else:
+            log.info("priority: normal (--priority normal)")
 
     if cmd == "jobs":
         js = ops.jobs(drives)
@@ -230,8 +289,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if bad else 0
 
     # build / update / rebuild ---------------------------------------------------
-    if a.priority == "low":
-        set_low_priority()
     targets = select(srcs, a.args, cmd, a.max_source_gb, log, state_of)
     if not targets:
         log.info("nothing to do")

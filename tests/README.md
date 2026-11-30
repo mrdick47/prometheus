@@ -64,3 +64,8 @@ and verify; `update` on the same ZIM re-embeds only those articles (others keep 
 resumes after a crash with only what is left and matches an uninterrupted run; a full-scan
 update lifts the cap too; search returns at most 2 hits per article. In `test_clone.py`, a
 target index at another cap (or only a different recorded cap) is stale and recopied.
+Priority (BAC-254, `tests/index/test_priority.py`, stubbed kernel32 and `os.nice`): Windows passes
+the full 64-bit process pseudo-handle and `BELOW_NORMAL_PRIORITY_CLASS`, checks the result and reads
+it back; failure, a wrong read-back or an exception logs a warning (also on stderr when stdout is
+JSON); POSIX reaches nice 19; `build`/`update`/`rebuild`/`verify`/`clone` apply it with `--priority
+low`, and `--priority normal`, `status`, `jobs` and `query` do not.

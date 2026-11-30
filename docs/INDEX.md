@@ -25,7 +25,9 @@ scripts\index.ps1 build|update|rebuild|verify|status <source|all>  (Windows)
 
 Common options: `--drive PATH` (repeatable, or `PROMETHEUS_DRIVES`) adds
 other drives, `--device auto|cpu|cuda`, `--max-source-gb N` (skip bigger ZIMs,
-they stay queued), `--priority low|normal` (low is the default),
+they stay queued), `--priority low|normal` (low is the default: `build`,
+`update`, `rebuild`, `verify` and `clone` run at BelowNormal on Windows and
+nice 19 elsewhere, log the priority applied, and warn if it could not be set),
 `--allow-unverified` (tests only).
 
 ## Full build versus incremental update

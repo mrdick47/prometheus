@@ -75,3 +75,8 @@ text in many articles tie exactly and crowd the sample out of the top 3 (on main
 "self-retrieval failed for 2/3 sampled chunks"); such ties now count as retrieved, including
 under the per-article hit limit, while wrong vectors and wrong offsets (segment checksums
 re-recorded so only self-retrieval can notice) still fail.
+Priority (BAC-254, `tests/index/test_priority.py`, stubbed kernel32 and `os.nice`): Windows passes
+the full 64-bit process pseudo-handle and `BELOW_NORMAL_PRIORITY_CLASS`, checks the result and reads
+it back; failure, a wrong read-back or an exception logs a warning (also on stderr when stdout is
+JSON); POSIX reaches nice 19; `build`/`update`/`rebuild`/`verify`/`clone` apply it with `--priority
+low`, and `--priority normal`, `status`, `jobs` and `query` do not.

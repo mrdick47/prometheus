@@ -131,12 +131,82 @@ function Format-Arg([string]$S) {
     if ($S -match '\s' -and -not ($S.StartsWith('"') -and $S.EndsWith('"'))) { return '"' + $S + '"' }
     return $S
 }
-function Start-Hidden([string]$File, [string[]]$ArgList, [string]$LogBase, [string]$WorkDir = $null) {
-    $sp = @{ FilePath = $File; ArgumentList = $ArgList; PassThru = $true }
-    if ($LogBase) { $sp.RedirectStandardOutput = "$LogBase.log"; $sp.RedirectStandardError = "$LogBase.log.err" }
-    if ($WorkDir) { $sp.WorkingDirectory = $WorkDir }
-    if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) { $sp.WindowStyle = 'Hidden' }
-    return (Start-Process @sp)
+function ConvertTo-WinArg([string]$S) {
+    # one argument on a Windows command line (MSVCRT rules), for the cmd.exe line below: quoted
+    # only when it has whitespace or a cmd metacharacter; trailing backslashes inside the quotes
+    # are doubled so "C:\some dir\" does not swallow its closing quote. I:\ stays unquoted.
+    if ($S -eq '') { return '""' }
+    if ($S -notmatch '[\s&|<>^()]') { return $S }
+    return '"' + ($S -replace '(\\+)$', '$1$1') + '"'
+}
+function Get-DetachedCmdLine([string]$File, [string[]]$ArgList, [string]$LogBase, [hashtable]$EnvVars) {
+    # cmd.exe /d /s /c "set "K=V" && "<exe>" <args> > "<log>.log" 2> "<log>.log.err" < NUL"
+    $parts = @()
+    if ($EnvVars) { foreach ($k in ($EnvVars.Keys | Sort-Object)) { $parts += ('set "{0}={1}" &&' -f $k, $EnvVars[$k]) } }
+    $parts += '"' + $File + '"'
+    $parts += @($ArgList | ForEach-Object { ConvertTo-WinArg $_ })
+    if ($LogBase) { $parts += ('> "{0}.log" 2> "{0}.log.err"' -f $LogBase) }
+    $parts += '< NUL'
+    return 'cmd.exe /d /s /c "' + ($parts -join ' ') + '"'
+}
+function Start-DetachedWin32([string]$File, [string[]]$ArgList, [string]$LogBase, [string]$WorkDir, [hashtable]$EnvVars) {
+    # Win32_Process.Create, as `prom chain start` does: the WMI service creates the process, so it
+    # inherits none of our handles and `prom kiwix start | more` or a captured run returns at once
+    # (Start-Process passed our stdout pipe on to the server and the caller waited until it exited).
+    # cmd.exe does the log redirection; PriorityClass 16384 = BelowNormal, which the server inherits;
+    # ShowWindow 0 = hidden. The new process gets the user's saved environment, not this session's,
+    # so whatever it needs from here comes in $EnvVars.
+    $cmd = Get-DetachedCmdLine $File $ArgList $LogBase $EnvVars
+    $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ PriorityClass = [uint32]16384; ShowWindow = [uint16]0 }
+    $a = @{ CommandLine = $cmd; ProcessStartupInformation = $si }
+    if ($WorkDir) { $a.CurrentDirectory = $WorkDir }
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a
+    if ($r.ReturnValue -ne 0) { throw "Win32_Process.Create returned $($r.ReturnValue) for: $cmd" }
+    # the server is cmd.exe's child: track its PID, so stop/status act on the server itself
+    $leaf = [IO.Path]::GetFileName($File)
+    for ($i = 0; $i -lt 50; $i++) {
+        $kids = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$($r.ProcessId)" |
+            Where-Object { $_.Name -ine 'conhost.exe' })
+        $hit = @($kids | Where-Object { $_.Name -ieq $leaf }) + $kids | Select-Object -First 1
+        if ($hit) { return [int]$hit.ProcessId }
+        if (-not (Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Warning "could not find the process cmd.exe (PID $($r.ProcessId)) started; it may have exited (see $LogBase.log.err)"
+    return [int]$r.ProcessId
+}
+function Get-ChildEnv([hashtable]$Conf, [hashtable]$Set) {
+    # what a detached server needs from this session: PROMETHEUS_* and prometheus.conf keys set here
+    # (environment wins over the conf file, as everywhere else), plus $Set. A value with a quote or
+    # % cannot go through the cmd.exe line safely and is left out with a warning.
+    $e = @{}
+    foreach ($k in [Environment]::GetEnvironmentVariables().Keys) {
+        if ($k -like 'PROMETHEUS_*' -or ($Conf -and $Conf.ContainsKey($k))) { $e[$k] = [Environment]::GetEnvironmentVariable($k) }
+    }
+    if ($Set) { foreach ($k in $Set.Keys) { $e[$k] = $Set[$k] } }
+    foreach ($k in @($e.Keys)) {
+        if ($e[$k] -match '["%]') { Write-Warning "not passing $k to the detached process (its value has a quote or %)"; $e.Remove($k) }
+    }
+    return $e
+}
+function Start-Detached([string]$File, [string[]]$ArgList, [string]$LogBase, [string]$WorkDir = $null, [hashtable]$EnvVars = @{}) {
+    # start a server in the background at BelowNormal with stdout/stderr in <LogBase>.log/.log.err;
+    # returns the server's PID right away
+    if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) { return Start-DetachedWin32 $File $ArgList $LogBase $WorkDir $EnvVars }
+    # pwsh on Linux/macOS (and the test suite): Start-Process with both streams redirected to files
+    # leaves the child no pipe of ours; it inherits this environment, so apply $EnvVars around the call
+    $saved = @{}
+    foreach ($k in $EnvVars.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $EnvVars[$k]) }
+    try {
+        $sp = @{ FilePath = $File; ArgumentList = @($ArgList | ForEach-Object { Format-Arg $_ }); PassThru = $true }
+        if ($LogBase) { $sp.RedirectStandardOutput = "$LogBase.log"; $sp.RedirectStandardError = "$LogBase.log.err" }
+        if ($WorkDir) { $sp.WorkingDirectory = $WorkDir }
+        $p = Start-Process @sp
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+    }
+    try { $p.PriorityClass = 'BelowNormal' } catch { }
+    return [int]$p.Id
 }
 
 # ---- kiwix ------------------------------------------------------------------------------
@@ -198,11 +268,11 @@ function Invoke-Kiwix([string[]]$A) {
             $bind = if (Test-Flag $A '-Lan') { 'ipv4' } else { '127.0.0.1' }   # ipv4 = every IPv4 interface (kiwix-serve 3.8)
             $logDir = Join-Path $drive 'run\logs'
             New-Item -ItemType Directory -Force $logDir | Out-Null
-            $p = Start-Hidden $tools.Serve @('--library', (Format-Arg $xml), '--port', $port, '--address', $bind, '--monitorLibrary') (Join-Path $logDir 'kiwix-serve')
-            Set-Content -LiteralPath $pidFile -Value $p.Id
+            $kpid = Start-Detached $tools.Serve @('--library', $xml, '--port', $port, '--address', $bind, '--monitorLibrary') (Join-Path $logDir 'kiwix-serve')
+            Set-Content -LiteralPath $pidFile -Value $kpid
             for ($i = 0; $i -lt 90 -and -not (Test-Http $url); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http $url)) { Write-Host "kiwix-serve did not answer at $url; see $logDir\kiwix-serve.log.err"; return 1 }
-            Write-Host "kiwix-serve PID $($p.Id) serving $drive\library at $url (bound to $bind)"
+            Write-Host "kiwix-serve PID $kpid serving $(Join-Path $drive 'library') at $url (bound to $bind)"
             if ($bind -eq 'ipv4') { Write-Host "LAN: http://<this-PC-IP>:$port/ works only with an inbound firewall rule for TCP $port (see README)" }
             return 0
         }
@@ -229,18 +299,17 @@ function Invoke-Ai([string[]]$A) {
             if (Get-PidFromFile $pidFile) { Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"; return 0 }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
-            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', (Format-Arg (Join-Path $logDir 'rag.log')),
+            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', (Join-Path $logDir 'rag.log'),
                        '--kiwix-url', "http://127.0.0.1:$($conf['KIWIX_PORT'])", '--llm-url', "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])")
             $d = Get-Opt $A '-Drive'
-            if ($d) { $args2 += @('--drive', (Format-Arg (Get-DriveRoot $d))) }
+            if ($d) { $args2 += @('--drive', (Get-DriveRoot $d)) }
             New-Item -ItemType Directory -Force $logDir | Out-Null
-            $env:PYTHONPATH = $ScriptDir
-            $p = Start-Hidden $py $args2 (Join-Path $logDir 'rag-console') $ScriptDir   # start-up errors land here
-            Set-Content -LiteralPath (Join-Path $Root 'run\rag.pid') -Value $p.Id
-            try { $p.PriorityClass = 'BelowNormal' } catch { }
+            $renv = Get-ChildEnv $conf @{ PYTHONPATH = $ScriptDir }
+            $rpid = Start-Detached $py $args2 (Join-Path $logDir 'rag-console') $ScriptDir $renv   # start-up errors land here
+            Set-Content -LiteralPath $pidFile -Value $rpid
             for ($i = 0; $i -lt 240 -and -not (Test-Http "$url/health"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http "$url/health")) { Write-Host "RAG did not start; see $logDir\rag.log and rag-console.log.err, or run it in the foreground: prom.ps1 ai serve"; return 1 }
-            Write-Host "RAG PID $($p.Id) at $url/  (try: $url/query?q=water+purification)"
+            Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
             $tier = Get-Opt $A '-Tier'
             if ($tier) {
                 & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host

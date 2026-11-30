@@ -206,8 +206,9 @@ Install (once per host, at an approved deploy):
    silent: `tesseract-ocr-w64-setup-5.4.0.20240606.exe /S` → `C:\Program Files\Tesseract-OCR\`
    (includes `eng` and `osd` traineddata). Or point `tesseract_cmd=` in `config\index.conf` /
    `PROMETHEUS_TESSERACT` at a portable copy.
-2. `run\venv-index\Scripts\pip install -r scripts\prometheus_index\requirements-ocr.txt`
-   (pinned: pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0).
+2. `run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`
+   (pinned with sha256 hashes: pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0 and their
+   dependency packaging 26.4; pip refuses any file whose hash is not listed).
 
 ```powershell
 prom ocr --plan                              # which PDFs, how many pages, per source
@@ -234,6 +235,11 @@ What it does: unpacks `apps\kiwix-tools_win-x86_64-*.zip` into `apps\windows-x86
 writes `run\kiwix\library.xml` listing every `library\*.zim` on that drive (rebuilt only when the
 set of ZIMs changes; kiwix-serve reloads it live), and runs kiwix-serve hidden with
 `--monitorLibrary`. PID: `<drive>\run\kiwix-serve.pid`; logs: `<drive>\run\logs\kiwix-serve.log*`.
+The server is started detached at BelowNormal through `Win32_Process.Create` (as `prom chain
+start` is), so `kiwix start` returns as soon as the server answers, even when its output is piped
+or captured (`prom kiwix start | more`, a scheduled task, a remote shell). The PID file holds the
+kiwix-serve PID itself, so `stop` and `status` act on the server. `ai start` works the same way
+(`run\rag.pid`, `run\logs\rag.log`, `rag-console.log*`).
 Ports: 8080 library (default), 8081 llamafile, **8082 RAG (reserved)**; use 8083+ for a second
 library.
 

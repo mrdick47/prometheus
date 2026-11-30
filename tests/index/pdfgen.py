@@ -66,3 +66,41 @@ def surrogate_cmap_pdf(lines: int = 12) -> bytes:
             5: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
             6: stream(cmap)}
     return build_pdf(objs)
+
+
+def blank_pdf(pages: int = 3) -> bytes:
+    """Pages with no text at all: what a scanned PDF looks like to a text extractor."""
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>"}
+    kids = []
+    nxt = 3
+    for _ in range(pages):
+        pnum, cnum = nxt, nxt + 1
+        nxt += 2
+        objs[cnum] = stream(b"0.9 g 72 72 468 648 re f")   # a grey box, no text
+        objs[pnum] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R >>"
+                      % cnum)
+        kids.append(b"%d 0 R" % pnum)
+    objs[2] = b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(kids), pages)
+    return build_pdf(objs)
+
+
+def image_pdf(pages: list[list[str]], size: int = 44) -> bytes:
+    """A real scanned-style PDF: each page is one bitmap of rendered text, no text layer.
+    Needs Pillow (the real-Tesseract test skips without it)."""
+    import io
+
+    from PIL import Image, ImageDraw, ImageFont
+    try:
+        font = ImageFont.load_default(size=size)
+    except TypeError:          # Pillow < 10.1
+        font = ImageFont.load_default()
+    imgs = []
+    for lines in pages:
+        img = Image.new("L", (1700, 2200), 255)
+        d = ImageDraw.Draw(img)
+        for i, line in enumerate(lines):
+            d.text((120, 160 + i * int(size * 1.8)), line, fill=0, font=font)
+        imgs.append(img)
+    buf = io.BytesIO()
+    imgs[0].save(buf, format="PDF", resolution=200.0, save_all=True, append_images=imgs[1:])
+    return buf.getvalue()

@@ -225,6 +225,8 @@ outside `index/`, `run/` and (via `fetch-model`) `models/embed/`.
 
 ## Install
 
+OCR has its own extra install step, described in the OCR section above.
+
 ```
 python3 -m venv run/venv-index
 run/venv-index/bin/pip install -r scripts/prometheus_index/requirements.txt   # Windows: run\venv-index\Scripts\pip
@@ -241,10 +243,80 @@ On a CUDA host use `onnxruntime-gpu` (plus the CUDA 12 / cuDNN 9 runtime, e.g. t
 `nvidia-*-cu12` pip wheels) instead of `onnxruntime`. `scripts/index status` and
 the log show which device was used.
 
+## OCR for scanned PDFs (BAC-258)
+
+A PDF whose text layer is shorter than `min_text_bytes_for_pdf` (200 B) is indexed with no
+chunks and counted as `needs_ocr`. `index ocr` reads those PDFs with Tesseract:
+
+```
+scripts/index ocr --plan                 # read-only: which PDFs, how many pages
+scripts/index ocr armypubs_en_all        # OCR one source (or several, or all)
+scripts/index ocr all --max-articles 5   # a short trial run
+scripts/index pause|resume|cancel armypubs_en_all
+```
+
+* **What it does:**
+  * Pages are rendered by pypdfium2 at `ocr_dpi` (300) in grey, so no poppler is needed.
+  * Tesseract reads them in `ocr_lang` (eng), `ocr_workers` pages in parallel (0 = half the
+    logical CPUs), one thread each.
+  * The page texts are joined, normalised and chunked like any other text and embedded.
+  * Only the OCR'd articles get new rows; nothing else is touched.
+* **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng`. It is stored per
+  article and in meta `ocr_engine`, `ocr_articles`, `ocr_pending` and `ocr_completed`. The
+  source signature and `extractor` stay the same, so OCR never makes an index model-mismatch
+  or forces a rebuild.
+* **Where the text lives:** the PDF has no text to re-extract, so the OCR text goes in an
+  `ocr_text` table in `state.db` (zlib, keyed by path and ZIM content hash). Query, verify and
+  self-retrieval read it there, and clone copies it with `state.db`. The table is created by the
+  first OCR write, so indexes that never ran OCR keep a byte-identical `state.db` and do not
+  turn clone-stale.
+* **Resumable:**
+  * Each finished page is written to `run/ocr-work/<source>/<hash>/pNNNNN.txt`.
+  * Each finished PDF is one index checkpoint (vectors and `ocr_text` in one transaction), after
+    which its work dir is deleted.
+  * After a crash, Ctrl+C or `cancel`, a rerun redoes only the pages that were in flight.
+    `cancel --discard` drops the unfinished pages.
+* **Pause:** `index pause|resume|cancel <source>` works between pages, and `index jobs` shows
+  mode `ocr`.
+* **Low priority:** `ocr` is a `--priority low` command (the default, BAC-254). Tesseract child
+  processes inherit BelowNormal on Windows and nice 19 on POSIX.
+* **Cache:** finished text is also kept in `run/ocr-cache/<source>/<hash>.json.gz`. A later
+  `rebuild` (fresh `state.db`) or a new ZIM release with the same PDF re-uses it
+  (`ocr_from_cache` in the result) instead of OCRing again.
+* **When a PDF changes:** a changed PDF (different content hash) is indexed again with no text
+  and shows up in `ocr --plan` again.
+* **Not covered:** PDFs that have a text layer on some pages but are scanned on others. They are
+  above the 200 B threshold, so they are not OCR'd.
+* **Survivor Library:** it stays in `defer_ocr`, so `build all` skips its 205 GiB. Build it on
+  purpose with `scripts/index build survivorlibrary.com_en_all --no-defer`, then run
+  `scripts/index ocr survivorlibrary.com_en_all --no-defer`.
+
+`status` still shows the build's `needs_ocr_pdfs` count. That count is per run: an update
+reports only the PDFs it re-read. `ocr --plan` scans the index itself and is the accurate
+list.
+
+### Install (Windows, e.g. POSEIDON)
+
+1. Tesseract 5.4.0 (UB Mannheim build, the upstream-recommended Windows binary):
+   `tesseract-ocr-w64-setup-5.4.0.20240606.exe` from
+   <https://github.com/UB-Mannheim/tesseract/releases/tag/v5.4.0.20240606>
+   (sha256 `c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9`).
+   * Install to the default `C:\Program Files\Tesseract-OCR`.
+   * English (`eng.traineddata`) and `osd` are included by default.
+   * Silent install: `tesseract-ocr-w64-setup-5.4.0.20240606.exe /S`.
+   * The indexer finds it there without PATH changes. Otherwise set `tesseract_cmd=` in
+     `config/index.conf` or `PROMETHEUS_TESSERACT`.
+2. Python packages, pinned, into the indexer venv:
+   `run\venv-index\Scripts\python.exe -m pip install -r scripts\prometheus_index\requirements-ocr.txt`
+   (pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0).
+3. Check: `scripts\index.ps1 ocr --plan` lists candidates. A missing binary or language file
+   makes `index ocr` exit 2 with the exact thing to install.
+
+On Linux: `apt install tesseract-ocr tesseract-ocr-eng`, plus the same pip file.
+
 ## Not done yet
 
-* Survivor Library (scanned PDFs): needs OCR and a sidecar text store; deferred
-  via `defer_ocr`.
+* PDFs with a partial text layer (scanned on some pages) are not OCR'd (see OCR above).
 * `custom-additions/docs/` as a per-drive source (BAC-188, BAC-158).
 * Picker/updater hooks, quiet hours / temperature pause, ANN or binary+rerank.
 

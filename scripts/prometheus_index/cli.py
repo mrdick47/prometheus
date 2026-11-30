@@ -340,9 +340,12 @@ def ocr_plan(a, drives, settings) -> int:
     from . import ocr as ocrmod
     srcs = discover_sources(drives, allow_unverified=a.allow_unverified, settings=settings)
     plans = []
+    engines: dict = {}
     for s in _ocr_targets(a, srcs):
         try:
-            plans.append(ocrmod.plan(s, settings))
+            if s.drive not in engines:   # what a run would use now (drive Tesseract first)
+                engines[s.drive] = ocrmod.current_engine(settings, s.drive)
+            plans.append({**ocrmod.plan(s, settings, engine=engines[s.drive]), "engine": engines[s.drive]})
         except Exception as e:
             plans.append({"source": s.id, "drive": str(s.drive), "error": f"{type(e).__name__}: {e}"})
     if a.json:

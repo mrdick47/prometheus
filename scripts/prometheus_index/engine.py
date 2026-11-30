@@ -483,7 +483,7 @@ class Run:
                     if hit is not None:   # OCR'd before (e.g. ahead of a rebuild): re-use it
                         text = hit[0]
                         tb = extract.to_utf8(text)
-                        pending_ocr.append((path, h, ocr_engine, hit[1], text))
+                        pending_ocr.append((path, h, hit[2], hit[1], text))   # the engine that made it
                         counters["ocr_from_cache"] += 1
                     else:
                         counters["needs_ocr_pdfs"] += 1

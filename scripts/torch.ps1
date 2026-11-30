@@ -379,6 +379,15 @@ function Invoke-Clone([string[]]$A) {
     if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]'; return 2 }
     $to = Get-DriveRoot $to
     $srcs = Get-Rest $A @('-to') @('-yes', '-noverify', '-notools')
+    if (-not (Test-Flag $A '-NoTools')) {
+        # preflight: the tools store must be complete (and fit) before any plan, copy or verify
+        $rc = Invoke-Tools @('carry', '--to', $to, '--check') $to
+        if ($rc -ne 0) {
+            Write-Host "refused before planning: no complete drive-tools store to carry to $to (exit $rc); nothing copied."
+            Write-Host "Fix it with: torch tools fetch   - or clone without the tools: torch clone -To $to -NoTools"
+            return $(if ($rc -eq 1) { 1 } else { $rc })
+        }
+    }
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to, '--plan'))
     if ($rc -ne 0) { Write-Host "plan failed (exit $rc); nothing copied"; return $rc }
     if (-not (Test-Flag $A '-Yes')) {

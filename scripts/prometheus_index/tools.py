@@ -384,7 +384,29 @@ def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
         raise
 
 
+def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
+    """Undo swap_in: the copy now in apps/<dir> goes, apps/<dir>.prev comes back (or, when there
+    was no copy before the swap, apps/<dir> is simply removed)."""
+    e = man["tools"][tool]
+    dest, prev = tool_dir(drive, e), prev_dir(drive, e)
+    bad = dest.with_name(dest.name + ".failed")
+    if bad.exists():
+        shutil.rmtree(bad)
+    if dest.exists():
+        _rename(dest, bad)
+    if had_before:
+        try:
+            _rename(prev, dest)
+        except BaseException:
+            _rename(bad, dest)          # never leave apps/<dir> missing
+            raise
+    shutil.rmtree(bad, ignore_errors=True)
+
+
 def rollback(drive: Path, man: dict, tool: str) -> None:
+    """apps/<dir>.prev -> apps/<dir>; the current copy becomes the new .prev. If the second
+    rename fails (a locked exe), the current copy goes back, as swap_in does; if the restored
+    copy does not verify against its own record, the swap is reverted the same way."""
     e = man["tools"][tool]
     dest, prev = tool_dir(drive, e), prev_dir(drive, e)
     if not prev.is_dir():
@@ -393,11 +415,33 @@ def rollback(drive: Path, man: dict, tool: str) -> None:
     tmp = dest.with_name(dest.name + ".rollback")
     if tmp.exists():
         shutil.rmtree(tmp)
-    if dest.exists():
+    had = dest.exists()
+    if had:
         _rename(dest, tmp)
-    _rename(prev, dest)
-    if tmp.exists():
+    try:
+        _rename(prev, dest)
+    except BaseException as ex:
+        if had:
+            _rename(tmp, dest)          # the current copy back where it was; .prev untouched
+        if isinstance(ex, ToolError):
+            raise ToolError(f"{tool}: rollback failed, nothing changed: {ex}") from None
+        raise
+    if had:
         _rename(tmp, prev)
+    after = tool_state(drive, man, tool, verify=True)
+    if after["state"] in ("modified", "missing", "unmanaged"):
+        # the copy we restored is damaged: put the one we replaced back (it becomes current again)
+        if had:
+            back = dest.with_name(dest.name + ".rollback")
+            _rename(dest, back)
+            try:
+                _rename(prev, dest)
+            except BaseException:
+                _rename(back, dest)
+                raise
+            _rename(back, prev)
+        raise ToolError(f"{tool}: the previous copy does not verify ({after['state']}); rollback reverted, "
+                        f"the current copy stays in place")
 
 
 def _guard_own_runtime(dest: Path) -> None:
@@ -501,6 +545,13 @@ def ocr_settings(drive: Path) -> tuple[int, str]:
     return int(s.get("ocr_dpi", DEFAULT_DPI) or DEFAULT_DPI), (s.get("ocr_lang") or DEFAULT_LANG)
 
 
+def runtime_version(e: dict) -> str:
+    """Tesseract's version as `tesseract --version` reports it (what a real OCR run stamps).
+    The manifest records it as runtime_version, checked against the real output of the pinned
+    build; `version` is the release name and may differ in format for other builds."""
+    return str(e.get("runtime_version") or e["version"])
+
+
 def pinned_engine(man: dict, dpi: int, lang: str) -> str | None:
     e = man["tools"].get("tesseract")
     if not e:
@@ -508,7 +559,7 @@ def pinned_engine(man: dict, dpi: int, lang: str) -> str | None:
     data = {Path(k).stem: v for k, v in e["files"].items() if k.startswith("tessdata/") and k.endswith(".traineddata")}
     if any(l not in data for l in lang.split("+")):
         return None
-    return engine_id(dpi, lang, fingerprint(e["version"], data, lang))
+    return engine_id(dpi, lang, fingerprint(runtime_version(e), data, lang))
 
 
 def ocr_engines(drive: Path) -> dict[str, dict[str, int]]:
@@ -650,11 +701,13 @@ def apply(drive: Path, man: dict, rows: list[dict], allow_fetch: bool) -> int:
         except BaseException:
             shutil.rmtree(staged, ignore_errors=True)     # a failed build leaves nothing behind
             raise
+        had = tool_dir(drive, man["tools"][t]).exists()
         swap_in(drive, man, t, staged)
         after = tool_state(drive, man, t, verify=True)
         if after["state"] != "ok":
-            raise ToolError(f"{t}: installed copy does not verify ({after['state']}); "
-                            f"`torch tools rollback {t}` restores the previous one")
+            unswap(drive, man, t, had)      # auto-revert: the previous copy is current again
+            raise ToolError(f"{t}: installed copy does not verify ({after['state']}); reverted to the "
+                            f"previous copy ({before['installed'] or 'none'}); nothing else changed")
         log(f"{t}: installed {after['installed']} at {after['dir']}")
         done.append((t, before["installed"], before["installed_digest"], after["installed"], after["installed_digest"]))
     try:
@@ -724,6 +777,31 @@ def seed(drive: Path, man: dict, tools: list[str]) -> int:
         log("  fetch them on a machine with internet (torch tools fetch -Drive X:\\) or carry them from a seeded drive")
         return 1
     return apply(drive, man, rows, allow_fetch=False)
+
+
+def carry_check(src: Path, dst: Path, man: dict, tools: list[str]) -> int:
+    """carry --check: could carry run now? Writes nothing. 0 = yes; 1 = the source store is
+    incomplete or the target lacks the space. torch clone and chain -SeedTarget run this as a
+    preflight, before any plan, copy or verify."""
+    miss = missing_artifacts(src, man, tools)
+    if miss:
+        log(f"carry --check: {src} has no complete tools store: {len(miss)} pinned artifact(s) missing "
+            f"or bad in {offline_dir(src)}")
+        for t, a, why in miss[:10]:
+            log(f"  - {t}: {a['file']} ({why})")
+        if len(miss) > 10:
+            log(f"  ... and {len(miss) - 10} more")
+        log("  fix: torch tools fetch (online) on that drive, or clone with -NoTools")
+        return 1
+    need = sum(a["size"] for t in tools for a in man["tools"][t]["artifacts"]
+               if check_artifact(artifact_path(dst, t, a), a) is not None)
+    free = shutil.disk_usage(dst).free
+    if need > free:
+        log(f"carry --check: {need / 1e6:.1f} MB to copy but only {free / 1e6:.1f} MB free on {dst}")
+        return 1
+    log(f"carry --check: ok; {need / 1e6:.1f} MB would be copied to {offline_dir(dst)} "
+        f"({free / 1e9:.1f} GB free)")
+    return 0
 
 
 def carry(src: Path, dst: Path, man: dict, tools: list[str]) -> int:
@@ -853,6 +931,8 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "carry":
             if not a.to:
                 raise ToolError("carry needs --to <drive>")
+            if a.check:
+                return carry_check(drive, drive_root(a.to), man, tools)
             return carry(drive, drive_root(a.to), man, tools)
         if a.cmd == "compare-venv":
             return compare_venv(Path(a.venv) if a.venv else drive / "run" / "venv-index", man)

@@ -172,6 +172,12 @@ Step 0 'jobs' '-'
 $j = Idx @('jobs')
 $running = @($j | Where-Object { $_ -match '@' -and $_ -notmatch '\s(done|cancelled|interrupted)\s' })
 if ($running.Count) { Stop-Chain "index jobs shows running jobs: $($running -join ' | ')" }
+if ($SeedTarget -and $CloneTo -and -not $SelfTest -and $StartAt -le 10) {
+    # preflight for step 10: a missing tools store stops the chain now, not after a long clone
+    $null = Tools @('carry', '--to', $CloneTo, '--check')
+    $st.exit_codes['0-tools-check'] = $script:rc; Save-Status
+    if ($script:rc -ne 0) { Stop-Chain "-SeedTarget: no complete drive-tools store to carry to $CloneTo (torch tools fetch first, or drop -SeedTarget)" }
+}
 
 if (-not $SelfTest) {
     Run-Index 1 'build' 'build' $Build

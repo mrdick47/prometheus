@@ -1,0 +1,226 @@
+# Prometheus chain runner (BAC-259): build/rebuild/update/OCR -> meta check -> deep verify ->
+# clone plan gate -> clone -> deep verify of the target. Generalised from the 2026-11-29
+# rebuild-clone run-chain.ps1. Normally started detached at BelowNormal by
+#   prom.ps1 chain start <options>
+# which creates the chain directory (run\chains\<name>-<time>) and passes -Dir.
+# Each index step is its own `index` process at --priority low, so prom.ps1 pause|resume|cancel all
+# work as usual. A STOP file in the chain directory stops the chain before its next step.
+param(
+    [string]$Dir,
+    [string[]]$Build = @(),
+    [string[]]$Rebuild = @(),
+    [string[]]$Update = @(),
+    [string[]]$Ocr = @(),
+    [switch]$NoDefer,
+    [string]$CloneTo,
+    [string[]]$ExpectCopy = @(),
+    [string[]]$AllowErrors = @(),
+    [int]$HeadroomGB = 25,
+    [switch]$AllowZimCopy,
+    [switch]$NoVerify,
+    [switch]$AllowSelfRetrievalMiss,
+    [int]$StartAt = 1,
+    [switch]$SelfTest,
+    [string]$Name = 'chain',
+    [switch]$Help
+)
+if ($Help -or -not $Dir) {
+@"
+prom.ps1 chain start [options]      (runs this script detached at BelowNormal)
+
+  -Build a,b        build these sources (step 1)
+  -Rebuild a,b      rebuild from scratch (step 2)
+  -Update a,b       update (step 3)              'all' works for any of these
+  -Ocr a,b          OCR pass for scanned PDFs (step 4); add -NoDefer for defer_ocr sources
+  -AllowErrors src=N,src2=M
+                    accept exactly N extraction errors for src in the meta check (step 5);
+                    any other source with errors>0 stops the chain
+  -NoVerify         skip the deep verify of the touched sources on this drive (step 6)
+  -CloneTo I:\      then plan (step 7), clone (step 8) and deep-verify the target (step 9)
+  -ExpectCopy a,b   the plan may copy/replace ONLY these (default: the touched sources;
+                    '*' = whatever the clone preset selects); anything else stops the chain
+  -HeadroomGB 25    planned bytes must fit in target free space minus this
+  -AllowZimCopy     let the plan copy ZIM files (default: stop if it would)
+  -AllowSelfRetrievalMiss
+                    accept a verify whose only problem is a self-retrieval sample miss
+  -StartAt N        resume at step N (earlier steps are skipped; the plan gate always runs
+                    before a clone)
+  -SelfTest         read-only dry run: jobs check, meta check, plan gate; no writes
+  -Name nightly     chain directory name prefix
+
+  Files in the chain directory: status.json (state, step, exit codes), chain.log (all output),
+  STOP (create it - or run prom.ps1 chain stop - to stop before the next step).
+  Exit: 0 finished (see status.json state), 1 stopped by a gate/failure/STOP, 2 refused to start.
+"@
+    if ($Help) { exit 0 } else { exit 2 }
+}
+
+$ErrorActionPreference = 'Continue'
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Root = Split-Path -Parent $ScriptDir
+$Log = Join-Path $Dir 'chain.log'
+$Status = Join-Path $Dir 'status.json'
+$Py = if ($env:PROMETHEUS_PYTHON) { $env:PROMETHEUS_PYTHON } else { Join-Path $Root 'run\venv-index\Scripts\python.exe' }
+$env:PYTHONPATH = $ScriptDir
+Set-Location $ScriptDir
+
+function L($x) { return ,@($x | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+$Build = L $Build; $Rebuild = L $Rebuild; $Update = L $Update; $Ocr = L $Ocr; $ExpectCopy = L $ExpectCopy
+$Allowed = @{}
+foreach ($a in (L $AllowErrors)) {
+    if ($a -notmatch '^(.+)=(\d+)$') { Write-Host "bad -AllowErrors item '$a' (want source=N)"; exit 2 }
+    $Allowed[$Matches[1]] = [int]$Matches[2]
+}
+$Touched = @($Build + $Rebuild + $Update + $Ocr | Select-Object -Unique)
+
+$st = [ordered]@{ chain = (Split-Path -Leaf $Dir); launcher_pid = $PID; started = (Get-Date).ToString('s');
+    state = 'running'; step = ''; source = ''; step_started = ''; exit_codes = [ordered]@{}; message = '';
+    start_at = $StartAt; selftest = [bool]$SelfTest; touched = $Touched; clone_to = $CloneTo;
+    expect_copy = $ExpectCopy; allowed_errors = $Allowed; self_retrieval_only = @() }
+function Save-Status { $tmp = "$Status.tmp"; ($st | ConvertTo-Json -Depth 6) | Set-Content -Path $tmp -Encoding UTF8; Move-Item -Force $tmp $Status }
+function W($m) { $l = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $m"; Add-Content -Path $Log -Value $l }
+function Stop-Chain($why) { W "CHAIN STOPPED: $why"; $st.state = 'stopped'; $st.message = $why; Save-Status; exit 1 }
+function Step($n, $name, $src) {
+    $st.step = "$n-$name"; $st.source = $src   # on STOP, status.json names the step that did not start
+    if (Test-Path (Join-Path $Dir 'STOP')) { Stop-Chain 'STOP file present' }
+    $st.step_started = (Get-Date).ToString('s'); Save-Status
+    W "=== STEP $n-$name :: $src"
+}
+function Idx([string[]]$IdxArgs) {
+    # one `index` command; output teed to chain.log; returns the lines; sets $script:rc
+    W ("RUN index " + ($IdxArgs -join ' '))
+    $lines = New-Object System.Collections.Generic.List[string]
+    & $Py -m prometheus_index @IdxArgs 2>&1 | ForEach-Object { $s = "$_"; Add-Content -Path $Log -Value "    $s"; $lines.Add($s) }
+    $script:rc = $LASTEXITCODE
+    W "EXIT $script:rc"
+    return ,$lines
+}
+function Json-Tail($lines) {
+    # the JSON document printed after the log lines (json.dumps(indent=1) starts with a lone [ or {)
+    $i = -1
+    for ($k = $lines.Count - 1; $k -ge 0; $k--) {
+        if ($lines[$k] -eq '[]') { return @() }
+        if ($lines[$k] -eq '[' -or $lines[$k] -eq '{') { $i = $k; break }
+    }
+    if ($i -lt 0) { return $null }
+    return (($lines[$i..($lines.Count - 1)]) -join "`n" | ConvertFrom-Json)
+}
+function Expand-All([string[]]$srcs) {
+    if ($srcs -notcontains 'all') { return ,$srcs }
+    $r = Idx @('status', '--json')
+    # 'all' = every source that has an index on this drive (unbuilt and orphaned ones are skipped)
+    return ,@((Json-Tail $r) | Where-Object { $_.size -gt 0 -and $_.state -ne 'orphaned' -and $_.drive -eq $Root } | ForEach-Object { $_.source } | Select-Object -Unique)
+}
+function Check-Meta($drive, [string[]]$srcs) {
+    $m = (& $Py -m prometheus_index.metacheck $drive @srcs) | ConvertFrom-Json
+    $bad = @()
+    foreach ($s in $srcs) {
+        $x = $m.$s
+        W "META $s@$drive : present=$($x.present) errors=$($x.errors) needs_ocr=$($x.needs_ocr) ocr_pending=$($x.ocr_pending) articles=$($x.articles) chunks=$($x.chunks) bytes=$($x.bytes) run_state=$($x.run_state) recap_state=$($x.recap_state)"
+        $n = [int]("0" + $x.errors)
+        $okErr = ($n -eq 0) -or ($Allowed.ContainsKey($s) -and $n -eq $Allowed[$s])
+        if ($n -gt 0 -and $okErr) { W "META $s@$drive : errors=$n is on the allow-list - accepted" }
+        if (-not $x.present -or -not $okErr -or $x.run_state -ne 'idle' -or $x.recap_state) { $bad += $s }
+    }
+    return ,$bad
+}
+function Verify([string[]]$IdxArgs, [string]$tag) {
+    $out = Idx (@('verify') + $IdxArgs + @('--deep', '--json'))
+    $st.exit_codes[$tag] = $script:rc; Save-Status
+    $res = Json-Tail $out
+    if ($null -eq $res) { W "VERIFY $tag : no JSON result"; return $false }
+    $ok = $true
+    foreach ($r in @($res)) {
+        $label = "$($r.source)@$($r.drive)"; $probs = @($r.problems)
+        if ($probs.Count -eq 0 -and $r.state -eq 'up to date') { W "VERIFY $label : OK"; continue }
+        if ($probs.Count -eq 0) { W "VERIFY $label : state '$($r.state)'"; $ok = $false; continue }
+        $other = @($probs | Where-Object { $_ -notmatch '^self-retrieval failed for \d+/\d+ sampled chunks$' })
+        if ($other.Count -eq 0 -and $AllowSelfRetrievalMiss) { W "VERIFY $label : self-retrieval sample miss only - accepted"; $st.self_retrieval_only += $label; continue }
+        W "VERIFY $label : FAIL $($probs -join '; ')"; $ok = $false
+    }
+    return $ok
+}
+function Run-Index($n, $name, $cmd, [string[]]$srcs, [string[]]$extra = @()) {
+    if (-not $srcs.Count -or $StartAt -gt $n) { return }
+    Step $n $name ($srcs -join ',')
+    $null = Idx (@($cmd) + $srcs + $extra + @('--priority', 'low'))
+    $st.exit_codes["$n-$name"] = $script:rc; Save-Status
+    if ($script:rc -ne 0) { Stop-Chain "$cmd exit $script:rc" }
+}
+
+New-Item -ItemType Directory -Force $Dir | Out-Null
+if (Test-Path $Status) {
+    if ($StartAt -le 1 -and -not $SelfTest) { Add-Content -Path $Log -Value "[$((Get-Date).ToString('s'))] status.json exists; use -StartAt N to resume or a new chain directory"; exit 2 }
+    Move-Item -Force $Status (Join-Path $Dir ("status-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
+}
+W "chain start: launcher PID $PID, root $Root, StartAt $StartAt, SelfTest $([bool]$SelfTest)"
+W "touched: $($Touched -join ',')  clone-to: $CloneTo  expect-copy: $($ExpectCopy -join ',')  allow-errors: $(($Allowed.Keys | ForEach-Object { "$_=$($Allowed[$_])" }) -join ',')"
+Save-Status
+
+# 0. nothing else may be running
+Step 0 'jobs' '-'
+$j = Idx @('jobs')
+$running = @($j | Where-Object { $_ -match '@' -and $_ -notmatch '\s(done|cancelled|interrupted)\s' })
+if ($running.Count) { Stop-Chain "index jobs shows running jobs: $($running -join ' | ')" }
+
+if (-not $SelfTest) {
+    Run-Index 1 'build' 'build' $Build
+    Run-Index 2 'rebuild' 'rebuild' $Rebuild
+    Run-Index 3 'update' 'update' $Update
+    $ocrExtra = @(); if ($NoDefer) { $ocrExtra = @('--no-defer') }
+    Run-Index 4 'ocr' 'ocr' $Ocr $ocrExtra
+}
+
+$TouchedIds = Expand-All $Touched
+if ($TouchedIds.Count -and $StartAt -le 5) {
+    Step 5 'meta' ($TouchedIds -join ',')
+    $bad = Check-Meta $Root $TouchedIds
+    if ($bad.Count) { Stop-Chain "meta not clean (errors/run_state/recap) for: $($bad -join ', ')" }
+}
+if ($TouchedIds.Count -and $StartAt -le 6 -and -not $NoVerify -and -not $SelfTest) {
+    Step 6 'verify' ($TouchedIds -join ',')
+    if (-not (Verify $TouchedIds '6-verify')) { Stop-Chain 'verify failed (see chain.log)' }
+}
+
+if ($CloneTo) {
+    # 7. plan gate: always runs before a clone, even with -StartAt 8
+    Step 7 'plan' $CloneTo
+    $p = Idx @('clone', '--to', $CloneTo, '--plan', '--json')
+    $st.exit_codes['7-plan'] = $script:rc; Save-Status
+    if ($script:rc -ne 0) { Stop-Chain "plan exit $script:rc" }
+    $plan = Json-Tail $p
+    if ($null -eq $plan) { Stop-Chain 'plan produced no JSON' }
+    $copy = @($plan.items | Where-Object { $_.action -eq 'copy' })
+    $planned = ($copy | Measure-Object -Property cost -Sum).Sum; if (-not $planned) { $planned = 0 }
+    foreach ($it in $plan.items) { W ("PLAN {0,-38} {1,-10} cost={2} zim={3} {4}" -f $it.source, $it.action, $it.cost, $it.copy_zim, $it.reason) }
+    W ("PLAN budget={0} free={1} planned={2} copies={3}" -f $plan.budget, $plan.free, $planned, $copy.Count)
+    $expect = if ($ExpectCopy.Count) { $ExpectCopy } else { $TouchedIds }
+    if ($expect -notcontains '*') {
+        $unexpected = @($copy | Where-Object { $expect -notcontains $_.source } | ForEach-Object { $_.source })
+        if ($unexpected.Count) { Stop-Chain "plan would copy/replace sources outside the expected set: $($unexpected -join ', ')" }
+        $missing = @($plan.items | Where-Object { $expect -contains $_.source -and $_.action -notin @('copy', 'up-to-date') } | ForEach-Object { "$($_.source)=$($_.action)" })
+        $notInPlan = @($expect | Where-Object { $plan.items.source -notcontains $_ })
+        if ($missing.Count -or $notInPlan.Count) { Stop-Chain "expected sources not copyable: $(($missing + $notInPlan) -join ', ') (not in clone.conf, skipped or excluded?)" }
+    }
+    $zim = @($copy | Where-Object { $_.copy_zim } | ForEach-Object { $_.source })
+    if ($zim.Count -and -not $AllowZimCopy) { Stop-Chain "plan would copy ZIM content (use -AllowZimCopy): $($zim -join ', ')" }
+    if ($planned -gt ([double]$plan.free - [double]$HeadroomGB * 1GB)) { Stop-Chain "planned $planned B does not fit: free $($plan.free) B minus $HeadroomGB GiB headroom" }
+    W "PLAN OK: $($copy.Count) copies, $planned B"
+    if (-not $SelfTest) {
+        Step 8 'clone' (($copy | ForEach-Object { $_.source }) -join ',')
+        if ($copy.Count) {
+            $null = Idx @('clone', '--to', $CloneTo, '--priority', 'low')
+            $st.exit_codes['8-clone'] = $script:rc; Save-Status
+            if ($script:rc -ne 0) { Stop-Chain "clone exit $script:rc" }
+        } else { W 'nothing to copy' }
+        Step 9 'verify-target' $CloneTo
+        if (-not (Verify @('all', '--drive', $CloneTo) '9-verify-target')) {
+            $st.state = 'finished-with-failures'; $st.message = "target verify failures on $CloneTo (see chain.log)"
+            W "CHAIN FINISHED WITH FAILURES: $($st.message)"; $st.step = 'done'; Save-Status; exit 0
+        }
+    }
+}
+$st.state = if ($SelfTest) { 'selftest-done' } else { 'finished-ok' }
+$st.message = 'all steps ok'; $st.step = 'done'; $st.source = ''; Save-Status
+W "CHAIN FINISHED: $($st.state)"
+exit 0

@@ -471,7 +471,7 @@ class Run:
                     continue
                 text = (extract.entry_to_text(mt, content) if raw is None
                         else extract.sidecar_text(self.layout, content, raw))
-                tb = text.encode("utf-8")
+                tb = extract.to_utf8(text)
                 if mt.startswith("application/pdf") and len(tb) < self.min_pdf:
                     counters["needs_ocr_pdfs"] += 1
                     log.warn(f"{src.id}: {path}: no text layer (needs OCR), recorded without chunks")
@@ -594,7 +594,7 @@ class Run:
                 h = extract.article_hash(content, raw)
                 text = (extract.entry_to_text(mt, content) if raw is None
                         else extract.sidecar_text(self.layout, content, raw))
-                tb = text.encode("utf-8")
+                tb = extract.to_utf8(text)
                 offs = extract.chunk_offsets(tb, max_chunks=cap_now)
                 chunks = [tb[s:e].decode("utf-8") for s, e in offs]
                 pending.append((path, h, chunks, offs))

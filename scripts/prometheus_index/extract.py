@@ -64,7 +64,25 @@ class _Text(HTMLParser):
             self.parts.append(data)
 
 
+def clean_text(s: str) -> str:
+    """Make text encodable as UTF-8. Valid surrogate pairs are joined into their character and
+    lone surrogates (e.g. a PDF ToUnicode CMap mapping a glyph to <D835>) become U+FFFD.
+    Text that already encodes is returned unchanged, so existing indexes keep their offsets
+    (text with a surrogate could never be indexed before: the UTF-8 encode raised)."""
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def to_utf8(s: str) -> bytes:
+    """UTF-8 bytes of extracted text; every place that encodes article text uses this."""
+    return clean_text(s).encode("utf-8")
+
+
 def _normalize(raw: str) -> str:
+    raw = clean_text(raw)
     lines = [_WS.sub(" ", ln).strip() for ln in raw.replace("\r", "\n").split("\n")]
     out: list[str] = []
     blank = 0
@@ -97,18 +115,44 @@ def html_to_text(raw: bytes) -> str:
     return _normalize("".join(p.parts).replace("\n", "\n\n"))
 
 
+# pypdf stops at a page tree deeper than 100 levels (a guard against hostile files), but real
+# PDFs have valid deeper trees: "files/Knots (11).pdf" in zimgit-post-disaster is a 160-level
+# chain with one page per level. pypdf walks the tree iteratively and still rejects cycles and
+# oversized trees (page_tree_maximum_entries), so a PDF that hits the depth limit is re-read
+# once with this limit. Other PDFs never take this path, so their text is unchanged.
+DEEP_PAGE_TREE_DEPTH = 10_000
+
+
+def _is_page_tree_depth_error(ex: Exception) -> bool:
+    return type(ex).__name__ == "LimitReachedError" and "page tree depth" in str(ex)
+
+
+def _pdf_pages(pypdf, raw: bytes) -> list[str]:
+    reader = pypdf.PdfReader(io.BytesIO(raw))
+    pages = []
+    for page in reader.pages:  # the first access flattens the page tree; may raise
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:
+            pages.append("")
+    return pages
+
+
 def pdf_to_text(raw: bytes) -> str:
     try:
         import pypdf  # optional dependency
     except ImportError:
         raise RuntimeError("pypdf is required to index PDF entries (pip install pypdf)")
-    reader = pypdf.PdfReader(io.BytesIO(raw))
-    pages = []
-    for page in reader.pages:
-        try:
-            pages.append(page.extract_text() or "")
-        except Exception:
-            pages.append("")
+    try:
+        pages = _pdf_pages(pypdf, raw)
+    except Exception as ex:
+        # Only the depth guard is retried. Any other page-list failure (cycles, broken xref,
+        # too many entries) still raises, so the engine counts the entry as an error.
+        apply = getattr(pypdf, "apply_configuration", None)
+        if not _is_page_tree_depth_error(ex) or apply is None:
+            raise
+        with apply(page_tree_maximum_depth=DEEP_PAGE_TREE_DEPTH):
+            pages = _pdf_pages(pypdf, raw)
     return _normalize("\n\n".join(pages))
 
 
@@ -231,7 +275,7 @@ def _read(arc, path: str) -> bytes | None:
 
 def _stub_title(content: bytes) -> str:
     m = _TITLE.search(decode_bytes(content))
-    return html_to_text(m.group(1).encode("utf-8")) if m else ""
+    return html_to_text(to_utf8(m.group(1))) if m else ""
 
 
 def _join(*parts: str) -> str:
@@ -282,7 +326,7 @@ def sidecar_text(layout: str, content: bytes, raw: bytes) -> str:
         return title
     if layout == "mindtouch":
         body = meta.get("htmlBody") or ""
-        return _join(title, html_to_text(body.encode("utf-8")))
+        return _join(title, html_to_text(to_utf8(body)))
     if layout == "youtube":
         return _youtube_text(meta) or title
     return title

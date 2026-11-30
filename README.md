@@ -196,6 +196,7 @@ Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db +
 | `torch tools status\|fetch\|update\|rollback\|carry\|compare-venv` | Drive tools: state, download, update (`--check`, `--plan`), rollback (see [updates](#keeping-tools-updated)) |
 | `torch chain start\|status\|stop\|help` | Long unattended runs (see [Chains](#long-unattended-runs-chains)) |
 | `torch kiwix start\|stop\|status [-Drive J:\|I:\] [-Port 8080] [-Lan]` | The library web server |
+| `torch kiwix firewall add\|remove\|status` | The one LAN rule: TCP 8080, Private, LocalSubnet (see [LAN access](#lan-access)) |
 | `torch ai start\|stop\|status\|query\|serve` | RAG search API on 8082 (+ llamafile with `-Tier`) |
 | `torch remove <src> [--yes]`, `torch fetch-model` | Delete one index; download the embedding model |
 
@@ -241,9 +242,13 @@ torch clone -To I:\ -Yes armypubs_en_all     # one source, no prompt
 J:\scripts\index.ps1 clone --to I:\ --plan --json   # raw plan (what the chain gate reads)
 ```
 
-`config/clone.conf` in this repo mirrors the deployed `J:\config\clone.conf` (I: preset: the 38
-sources above in full, `layout=standalone`, `budget_gb=0`, `headroom_gb=25`). Deploys never copy
-`config\` (see [Deploying changes](#deploying-changes-to-poseidon)). One-off overrides:
+`config/clone.conf` in this repo is the deployed `J:\config\clone.conf` (I: preset: 38 sources,
+`layout=standalone`, `budget_gb=0`, `headroom_gb=25`) plus the five Phase 2 sources at the end of
+`sources=`: `mdwiki_en_all`, `wiktionary_en_all_nopic`, `wikipedia_en_all_maxi`,
+`stackoverflow.com_en_all`, `survivorlibrary.com_en_all` (their ZIMs are already on I:; until a
+source has a J: index the clone skips it). `gutenberg_en_all` stays on J: only (its 206 GiB ZIM is
+not on I:). Deploys never copy `config\`: the drive file changes in its own approved step
+([Changing a drive's clone.conf](#changing-a-drives-cloneconf)). One-off overrides:
 `index.ps1 clone --headroom-gb N --layout X` (not via `torch clone`).
 
 Copies are checksummed and resumable; re-run the same command after an interruption. A changed
@@ -266,6 +271,31 @@ torch chain status          # newest chain: state, step, last log lines
 torch chain stop            # STOP file: stops before the next step (then: torch pause all)
 torch chain help            # all options (-Build -Rebuild -Ocr -NoDefer -NoVerify -HeadroomGB -StartAt ...)
 ```
+
+**Deferred sources (`-NoDefer`).** `defer_ocr` in `config\index.conf` (Survivor Library) keeps
+`all` runs from starting a multi-day build or OCR pass. A chain that names a deferred source in
+`-Build`, `-Rebuild`, `-Update` or `-Ocr` refuses to start (exit 2) unless `-NoDefer` is given;
+with it, every one of those steps runs with `--no-defer`. Once a deferred source has an index,
+verify, status, query, the RAG server and the clone treat it like any other index (no flag
+needed); only build, update, rebuild and ocr still need `--no-defer`.
+
+**Phase 2 (the five new sources, prepared, not run).** After the [clone.conf
+change](#changing-a-drives-cloneconf) is on J: (the plan gate stops on sources clone.conf does
+not list):
+
+```powershell
+torch chain start -Name phase2 -NoDefer `
+  -Build mdwiki_en_all,wiktionary_en_all_nopic,wikipedia_en_all_maxi,stackoverflow.com_en_all,survivorlibrary.com_en_all `
+  -Ocr survivorlibrary.com_en_all -CloneTo I:\ -SeedTarget
+```
+
+Step 1 builds the five in one `index build` (smallest ZIM first: mdwiki, wiktionary,
+stackoverflow, wikipedia, survivorlibrary), step 4 OCRs Survivor Library's scanned PDFs, then the
+usual meta check, deep verify, plan gate (copies limited to the five), clone and target verify.
+`torch pause all` / `torch resume all` pause the long steps; OCR resumes per page. A new source
+with extraction errors (likely for Survivor's PDFs) stops the chain at step 5 by design: read
+`chain.log`, then resume with `-StartAt 5 -AllowErrors survivorlibrary.com_en_all=N` and the same
+options. Rough time on POSEIDON: 7-14 days, most of it Survivor OCR (see the PR #17 estimate).
 
 Steps: 0 nothing else running → 1 build → 2 rebuild → 3 update → 4 OCR → 5 meta check (errors,
 run state; `-AllowErrors src=N`) → 6 deep verify on J: → 7 **plan gate** (copies must be inside
@@ -328,21 +358,39 @@ kiwix-serve PID itself, so `stop` and `status` act on the server. `ai start` wor
 Ports: 8080 library (default), 8081 llamafile, **8082 RAG (reserved)**; use 8083+ for a second
 library.
 
-**LAN access.** By default the server listens on 127.0.0.1 only. `-Lan` listens on every IPv4
-interface; other computers then use `http://<POSEIDON's IP>:8080/` (find it with `ipconfig`).
-Windows also needs an inbound firewall rule, created once by an administrator (POSEIDON's network
-"BaconNet" is a Private profile):
+### LAN access
+
+Only the Kiwix library is ever offered to other computers, and only on purpose:
+
+* `torch kiwix start` listens on 127.0.0.1. `torch kiwix start -Lan` listens on every IPv4
+  interface; other PCs then open `http://<POSEIDON's IP>:8080/` (find it with `ipconfig`).
+* Windows also needs one inbound firewall rule. `torch kiwix firewall` manages exactly that rule,
+  named `Prometheus Kiwix 8080`: inbound, allow, **TCP 8080 only, Private profile only, remote
+  addresses LocalSubnet only** (POSEIDON's network "BaconNet" is a Private profile).
 
 ```powershell
-New-NetFirewallRule -DisplayName "Prometheus Kiwix 8080" -Direction Inbound -Protocol TCP `
-  -LocalPort 8080 -Profile Private -RemoteAddress LocalSubnet -Action Allow
-# remove: Remove-NetFirewallRule -DisplayName "Prometheus Kiwix 8080"
+torch kiwix firewall status     # absent / present and correct / differs (what), + network profiles
+torch kiwix firewall add        # create it (elevated); already correct = nothing changes
+torch kiwix firewall remove     # delete it (elevated); already gone = nothing changes
 ```
 
-Without the rule Windows may show an "allow access" prompt the first time kiwix-serve listens on
-the LAN; until someone allows it, only this PC can connect. Older launchers still work:
-`scripts\start-library.ps1` / `stop.ps1` (they serve the ZIMs directly, bind per
-`config\prometheus.conf`, default `0.0.0.0`).
+  `add` and `remove` are idempotent and need an elevated PowerShell. Without one they change
+  nothing and print the exact command to run, e.g.
+  `Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -NoExit -File "J:\scripts\torch.ps1" kiwix firewall add'`
+  (plus the equivalent `New-NetFirewallRule ...` line for a window that is already elevated). A
+  rule with that name but other settings (another port, profile or address range, disabled, or a
+  duplicate) is reported by `status` and replaced by `add`. Exit codes: status 0 correct /
+  1 absent / 3 differs; add/remove 0 done or nothing to do / 1 needs elevation; 2 = not Windows.
+* The rule covers 8080 only. `-Lan -Port 8083` says so: other PCs cannot reach a second library.
+* **The AI stays on this PC.** The RAG API (8082) binds 127.0.0.1 only: `prometheus_index.rag`
+  refuses any non-loopback `--host`, and `torch ai start` / `ai serve` pass `--host 127.0.0.1`.
+  `torch ai start -Tier` starts llamafile (8081) on 127.0.0.1 as well. No firewall rule is ever
+  made for 8081 or 8082.
+* Without the rule Windows may show an "allow access" prompt the first time kiwix-serve listens
+  on the LAN; until someone allows it, only this PC can connect.
+* Older launchers still work: `scripts\start-library.ps1` / `stop.ps1` (they serve the ZIMs
+  directly and bind per `config\prometheus.conf`, default `0.0.0.0`; they do not use torch's
+  loopback rules).
 
 ## Browsing and searching by hand
 
@@ -397,7 +445,7 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
 `scripts\` only.** `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
 copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
-`layout=standalone`, `headroom_gb=25` and its 38-source list) are never overwritten.
+`layout=standalone`, `headroom_gb=25` and its source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
 2. List the files to copy, and the files the PR renamed away or deleted, and check both lists:
@@ -414,11 +462,26 @@ copied by a deploy, so the drive's own settings (for example `J:\config\clone.co
    `torch kiwix status`.
 7. Roll back by copying the backup folder over `J:\scripts` and deleting the files the deploy added.
 
-A drive config change is a separate, approved step: edit the one key on the drive, keep a backup,
-and first run `python -m prometheus_index.deployguard clone-conf J:\config\clone.conf <new file>`,
-which refuses a lower `headroom_gb`, a higher `budget_gb` or a different `layout`. The repo's
-`config/clone.conf` mirrors the deployed preset and a test keeps it at `layout=standalone`,
-`headroom_gb=25`.
+### Changing a drive's clone.conf
+
+A drive config change is a separate, approved step, never part of a deploy. For
+`J:\config\clone.conf` (for example the five Phase 2 sources in the repo's `config/clone.conf`):
+
+1. Back it up: `Copy-Item J:\config\clone.conf J:\run\clone.conf.bak-<date>` and note its sha256
+   (`Get-FileHash`). The deployed file as of 2026-11-30 is sha256 `8775f75a...fda31`.
+2. Check the new file against the drive's, from `J:\scripts` with the drive's Python
+   (`J:\apps\python\python.exe`, or `J:\run\venv-index\Scripts\python.exe` until `torch seed`
+   has run): `python -m prometheus_index.deployguard clone-conf J:\config\clone.conf <new file>`.
+   It exits 0 only when the new file is not weaker: it **accepts added (or reordered) sources**
+   and **refuses** a removed source, a lower `headroom_gb`, a different `layout`, or a higher
+   (or newly non-zero) `budget_gb`, printing each reason.
+3. Copy the checked file over `J:\config\clone.conf`, compare its sha256 with the file you
+   checked, and look at `J:\scripts\index.ps1 clone --to I:\ --plan` (a plan copies nothing).
+4. Roll back by copying the backup over it.
+
+The repo's `config/clone.conf` is the deployed preset plus the Phase 2 sources; tests keep it at
+`layout=standalone`, `budget_gb=0`, `headroom_gb=25` and check that deployguard accepts it
+against a byte-exact copy of the deployed file (`tests/index/fixtures/`).
 
 ## Troubleshooting
 
@@ -427,7 +490,7 @@ which refuses a lower `headroom_gb`, a higher `budget_gb` or a different `layout
 | "running scripts is disabled" | Use `J:\scripts\torch ...` (the .cmd) or `powershell -ExecutionPolicy Bypass -File J:\scripts\torch.ps1 ...` |
 | `torch kiwix start`: port already serving | Something else is on 8080: `torch kiwix status`, `Get-NetTCPConnection -LocalPort 8080`; or use `-Port 8083` |
 | Library list is missing a new ZIM | It refreshes on the next `torch kiwix start`; or `torch kiwix stop; torch kiwix start` |
-| Other PCs cannot open the library | Start with `-Lan`, add the firewall rule above, use POSEIDON's IP, same subnet |
+| Other PCs cannot open the library | `torch kiwix start -Lan`, `torch kiwix firewall status` (then `add`, elevated), use POSEIDON's IP, same subnet, Private network |
 | `index: ... busy` / locked | Another job holds the source: `torch jobs`; wait, `torch pause`, or `torch cancel` |
 | State `stale` / `cap-stale` | `torch update <src>` |
 | State `model-mismatch` | Built with another model or extractor: `torch rebuild <src>` |

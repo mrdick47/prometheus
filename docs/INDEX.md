@@ -293,7 +293,10 @@ scripts/index pause|resume|cancel armypubs_en_all
   above the 200 B threshold, so they are not OCR'd.
 * **Survivor Library:** it stays in `defer_ocr`, so `build all` skips its 205 GiB. Build it on
   purpose with `scripts/index build survivorlibrary.com_en_all --no-defer`, then run
-  `scripts/index ocr survivorlibrary.com_en_all --no-defer`.
+  `scripts/index ocr survivorlibrary.com_en_all --no-defer` (or one chain:
+  `torch chain start -Build survivorlibrary.com_en_all -Ocr survivorlibrary.com_en_all -NoDefer ...`).
+  Once its index exists, `defer_ocr` only gates build, update, rebuild and ocr: verify, status,
+  query, the RAG server and clone use it like any other index.
 
 `status` still shows the build's `needs_ocr_pdfs` count. That count is per run: an update
 reports only the PDFs it re-read. `ocr --plan` scans the index itself and is the accurate

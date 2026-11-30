@@ -299,6 +299,8 @@ def test_real_tesseract_end_to_end(env):
     finally:
         st.close()
     assert "RAINWATER" in text and "SAND FILTER" in text, text
+    assert info["fingerprint"].startswith("t") and IndexStore(s.index_dir, readonly=True).ocr_text(SCAN)[1] == \
+        ocr.engine_id(300, "eng", info["fingerprint"])                   # the real Tesseract is in the ID
     print(f"real OCR: 2 pages in {time.time() - t0:.1f}s, tesseract {info['tesseract_version']}")
 
 
@@ -310,3 +312,32 @@ def test_cli_ocr_plan_json(env, capsys):
     mine = [p for p in out if p["source"] == s.id]
     assert mine and mine[0]["articles"] == 1 and mine[0]["pages"] == 5
     assert mine[0]["candidates"][0]["path"] == SCAN
+
+
+def test_changed_tesseract_makes_ocrd_articles_stale_and_rebuild_keeps_the_engine(env):
+    """Engine ID = base + Tesseract fingerprint (version + language data hash): the same engine
+    is never redone, a changed one makes the article stale; a rebuild re-uses the cache and keeps
+    the engine that made it (builds do not run Tesseract)."""
+    s = _built(env)
+    fa, fb = ocr.fingerprint("5.4.0.20240606", {"eng": "a" * 64}), ocr.fingerprint("5.5.0", {"eng": "a" * 64})
+    ea, eb = ocr.engine_id(300, "eng", fa), ocr.engine_id(300, "eng", fb)
+
+    def run_with(fp):
+        return ocr.OcrRun(s, env.emb, dict(env.settings, ocr_workers="2"), LOG, render=FakeDoc,
+                          recognize=Recognizer(), info={"fingerprint": fp}).execute()
+
+    assert run_with(fa)["articles_ocrd"] == 1
+    assert IndexStore(s.index_dir, readonly=True).ocr_text(SCAN)[1] == ea
+    assert ocr.plan(s, env.settings, engine=ea)["articles"] == 0
+    assert ocr.plan(s, env.settings, engine=eb)["articles"] == 1          # stale for a new Tesseract
+    assert ocr.plan(s, env.settings)["articles"] == 0                     # engine unknown: not stale
+    assert run_with(fa)["articles_ocrd"] == 0                              # same engine: nothing redone
+    r = run_with(fb)
+    assert r["articles_ocrd"] == 1 and r["from_cache"] == 0, r             # the old cache is not re-used
+    assert IndexStore(s.index_dir, readonly=True).ocr_text(SCAN)[1] == eb
+    v = ops.verify_source(s, config_signature(env.emb), deep=True, emb=env.emb, samples=50)
+    assert v["state"] == "up to date" and not v["problems"], v              # re-OCR replaced in place
+    assert ocr.plan(s, env.settings, engine=eb)["articles"] == 0
+    r = Run(s, "rebuild", env.emb, env.settings, LOG).execute()
+    assert r["ocr_from_cache"] == 1, r
+    assert IndexStore(s.index_dir, readonly=True).ocr_text(SCAN)[1] == eb

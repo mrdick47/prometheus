@@ -4,6 +4,8 @@
         exit 0 when every path is inside the deploy set (scripts/ only), else 1 and the
         offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
         is never deployed: drive configs are changed on purpose, one key at a time.
+        Run it on the files a deploy deletes too (renamed away or removed in the PR): the
+        same rule applies, so a deploy never deletes anything outside scripts/.
     python -m prometheus_index.deployguard clone-conf <deployed clone.conf> <candidate>
         exit 0 when the candidate is not weaker than the deployed file, else 1 with reasons:
         a lower headroom_gb, a higher (or newly non-zero) budget_gb, or a different layout.

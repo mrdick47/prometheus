@@ -440,8 +440,11 @@ def rollback(drive: Path, man: dict, tool: str) -> None:
                 _rename(back, dest)
                 raise
             _rename(back, prev)
-        raise ToolError(f"{tool}: the previous copy does not verify ({after['state']}); rollback reverted, "
-                        f"the current copy stays in place")
+            raise ToolError(f"{tool}: the previous copy does not verify ({after['state']}); rollback reverted, "
+                            f"the current copy stays in place")
+        raise ToolError(f"{tool}: the previous copy does not verify ({after['state']}), and there was no current "
+                        f"copy to go back to: {dest} now holds that unverified copy. Reinstall the pinned one "
+                        f"with `torch seed`.")
 
 
 def _guard_own_runtime(dest: Path) -> None:

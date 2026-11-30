@@ -8,8 +8,9 @@
         same rule applies, so a deploy never deletes anything outside scripts/.
     python -m prometheus_index.deployguard clone-conf <deployed clone.conf> <candidate>
         exit 0 when the candidate is not weaker than the deployed file, else 1 with reasons:
-        a lower headroom_gb, a higher (or newly non-zero) budget_gb, a different layout, or a
-        source the deployed file lists that the candidate drops. Adding sources (or
+        a lower headroom_gb, a higher (or newly non-zero) budget_gb, a different layout, a
+        source the deployed file lists that the candidate drops, or a missing or empty sources=
+        line where the deployed file has a list (that would mean every source). Adding sources (or
         reordering them) is accepted: that is how new indexes reach the clone.
 
 Both checks only read files.
@@ -48,7 +49,8 @@ def read_clone(text: str) -> dict:
     return {"layout": (c.get("layout") or "auto").strip().lower(),
             "budget_gb": float(c.get("budget_gb") or 0),
             "headroom_gb": float(c.get("headroom_gb") or DEFAULT_HEADROOM_GB),
-            "sources": [x.strip() for x in (c.get("sources") or "").split(",") if x.strip()]}
+            "sources": [x.strip() for x in (c.get("sources") or "").split(",") if x.strip()],
+            "has_sources": "sources" in c}
 
 
 def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
@@ -63,7 +65,14 @@ def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
         why.append(f"budget_gb would change from {d['budget_gb']:g} to {c['budget_gb']:g}")
     # sources: an empty list means "every source" (clone.load_preset). Entries are compared as
     # written (wildcards included), so dropping or rewriting a deployed entry is a removal.
-    if c["sources"]:
+    if d["sources"] and not c["has_sources"]:
+        # a dropped line silently means "every source": never accept that by accident
+        why.append(f"the sources= line is missing (the deployed file lists {len(d['sources'])}; "
+                   f"a missing line would clone every source)")
+    elif d["sources"] and not c["sources"]:
+        why.append(f"sources= is empty (the deployed file lists {len(d['sources'])}; "
+                   f"empty would clone every source)")
+    elif c["sources"]:
         if not d["sources"]:
             why.append(f"sources would narrow from all to {len(c['sources'])} listed")
         else:

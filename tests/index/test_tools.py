@@ -509,3 +509,15 @@ def test_current_engine_and_ocr_plan_warn_about_a_path_tesseract(tmp_path, monke
     from prometheus_index import cli
     import inspect
     assert "current_engine(settings, s.drive)" in inspect.getsource(cli.ocr_plan)
+
+
+def test_rollback_with_no_current_copy_and_a_bad_prev_says_so(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    shutil.rmtree(drive / "apps/tesseract")                                   # no current copy
+    (drive / "apps/tesseract.prev/tesseract.exe").write_bytes(b"DAMAGED")
+    with pytest.raises(tools.ToolError) as ei:
+        tools.rollback(drive, k.man, "tesseract")
+    msg = str(ei.value)
+    assert "no current copy to go back to" in msg and "torch seed" in msg
+    assert "rollback reverted" not in msg and "current copy stays in place" not in msg

@@ -10,4 +10,4 @@ Linear: BAC-
 - [ ] Head verified: `git cat-file -e <sha>` and a clean `git status`
 - [ ] PowerShell scripts ASCII-only and Windows PowerShell 5.1 compatible (if touched)
 - [ ] No data, logs, venvs or secrets committed
-- [ ] Deploy notes: files to copy, venv/pip or installer changes, anything written on the drives at first run
+- [ ] Deploy notes: files to copy (scripts/ only, checked with `python -m prometheus_index.deployguard files ...`; config/ is never deployed), venv/pip or installer changes, anything written on the drives at first run

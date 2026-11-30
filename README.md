@@ -154,6 +154,11 @@ prom clone -To I:\ -Yes armypubs_en_all     # one source, no prompt
 J:\scripts\index.ps1 clone --to I:\ --plan --json   # raw plan (what the chain gate reads)
 ```
 
+`config/clone.conf` in this repo mirrors the deployed `J:\config\clone.conf` (I: preset: the 38
+sources above in full, `layout=standalone`, `budget_gb=0`, `headroom_gb=25`). Deploys never copy
+`config\` (see [Deploying changes](#deploying-changes-to-poseidon)). One-off overrides:
+`index.ps1 clone --headroom-gb N --layout X` (not via `prom clone`).
+
 Copies are checksummed and resumable; re-run the same command after an interruption. A changed
 index (new extractor, cap, chunks, bytes or errors) is re-copied. ZIMs are copied only with
 `--with-content`. A source not listed in `sources=` is never cloned.
@@ -180,6 +185,13 @@ run state; `-AllowErrors src=N`) → 6 deep verify on J: → 7 **plan gate** (co
 `-ExpectCopy`, default = the sources this chain touched; no ZIM copies; fits in free space minus
 `-HeadroomGB`) → 8 clone → 9 deep verify of the target. Any failed gate stops the chain with the
 reason in `status.json`; resume with the same options plus `-StartAt N`.
+
+**Two separate headroom settings.** `headroom_gb` in `clone.conf` (25) is the clone's own reserve:
+the plan's budget is target free space minus it, so the clone never plans past it. The chain's
+`-HeadroomGB` (default 25) is a separate, second check the chain gate applies to the same plan
+(planned bytes must fit in free space minus `-HeadroomGB`). Both must pass, so the larger one wins
+in practice; `-HeadroomGB` never changes `clone.conf`, and lowering it does not lower the clone's
+reserve.
 
 ## OCR for scanned PDFs
 
@@ -291,17 +303,28 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 
 ## Deploying changes to POSEIDON
 
-Changes reach `J:\scripts` only through a merged PR and an approved deploy:
+Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
+`scripts\` only.** `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
+copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
+`layout=standalone`, `headroom_gb=25` and its 38-source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
-2. Back up every file that will be replaced to `J:\run\deploy-backup-<date>-pre-<sha>\`.
-3. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
+2. List the files to copy and check them:
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/`.
+3. Back up every file that will be replaced to `J:\run\deploy-backup-<date>-pre-<sha>\`.
+4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
    against the git blob (SHA-256 of the file = SHA-256 of `git show <sha>:<path>`).
-4. Venv changes (new pip pins, e.g. OCR) and installers (Tesseract) only when the deploy plan
-   lists them.
-5. Smoke test: `prom status`, `prom jobs`, `prom verify <one source>`; for scripts
-   `prom help`, `prom kiwix status`.
-6. Roll back by copying the backup folder over `J:\scripts`.
+5. Venv changes (new pip pins, e.g. `requirements-ocr.txt`) and installers (Tesseract) only when
+   the deploy plan lists them.
+6. Smoke test: `prom status`, `prom jobs`, `prom verify <one source>`, `prom help`,
+   `prom kiwix status`.
+7. Roll back by copying the backup folder over `J:\scripts`.
+
+A drive config change is a separate, approved step: edit the one key on the drive, keep a backup,
+and first run `python -m prometheus_index.deployguard clone-conf J:\config\clone.conf <new file>`,
+which refuses a lower `headroom_gb`, a higher `budget_gb` or a different `layout`. The repo's
+`config/clone.conf` mirrors the deployed preset and a test keeps it at `layout=standalone`,
+`headroom_gb=25`.
 
 ## Troubleshooting
 

@@ -19,6 +19,11 @@ DEFAULTS = {
     "lock_stale_after_sec": "21600",
     "defer_ocr": "survivorlibrary.com_en_all",  # scanned-PDF sources: need OCR, not indexed here
     "min_text_bytes_for_pdf": "200",  # PDFs with less text than this count as "needs OCR"
+    # OCR pass (BAC-258): index ocr <source>
+    "ocr_dpi": "300",              # page render resolution for Tesseract
+    "ocr_lang": "eng",             # Tesseract language(s), e.g. eng or eng+fra
+    "ocr_workers": "0",            # parallel Tesseract processes; 0 = half the logical CPUs
+    "tesseract_cmd": "",           # empty = PATH, then C:\Program Files\Tesseract-OCR
 }
 
 
@@ -138,7 +143,8 @@ def discover_sources(drives: list[Path], allow_unverified: bool = False,
             if not src.verified and not allow_unverified:
                 src.reason = "unverified (no matching run/verified marker)"
             elif any(src.id == x or src.id.startswith(x) for x in defer):
-                src.reason = "deferred: scanned PDFs need OCR (not indexed yet)"
+                src.reason = ("deferred (defer_ocr in index.conf): mostly scanned PDFs; build it "
+                              "with --no-defer, then run index ocr")
             out.append(src)
     return out
 

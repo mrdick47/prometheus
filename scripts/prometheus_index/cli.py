@@ -1,4 +1,4 @@
-"""index build|update|rebuild|verify|status|remove|query|pause|resume|cancel|jobs|fetch-model"""
+"""index build|update|rebuild|verify|status|remove|query|pause|resume|cancel|jobs|fetch-model|clone|ocr"""
 from __future__ import annotations
 
 import argparse
@@ -16,13 +16,13 @@ from .engine import (Cancelled, Interrupted, Log, Run, Stopper, config_signature
                      write_control)
 
 CMDS = ["build", "update", "rebuild", "verify", "status", "remove", "query", "pause",
-        "resume", "cancel", "jobs", "fetch-model", "clone"]
+        "resume", "cancel", "jobs", "fetch-model", "clone", "ocr"]
 
 
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 POSIX_LOW_NICE = 19
 # Long-running commands that honour --priority low (BAC-254: clone and verify were missing).
-LOW_PRIORITY_CMDS = ("build", "update", "rebuild", "verify", "clone")
+LOW_PRIORITY_CMDS = ("build", "update", "rebuild", "verify", "clone", "ocr")
 
 
 def _windows_below_normal(k32=None, last_error=None) -> tuple[bool, str]:
@@ -114,6 +114,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--headroom-gb", type=float, default=None, help="clone: free space to leave")
     p.add_argument("--replace", action="store_true",
                    help="clone: overwrite a different finished index on the target")
+    p.add_argument("--no-defer", action="store_true",
+                   help="build/update/ocr: include sources listed in defer_ocr (index.conf)")
+    p.add_argument("--max-pages", type=int, default=0,
+                   help="ocr: skip PDFs with more pages than this (0 = no limit)")
+    p.add_argument("--max-articles", type=int, default=0,
+                   help="ocr: stop after this many PDFs (0 = all; for a trial run)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-log-file", action="store_true")
     p.add_argument("--crash-after", type=int, default=None, help=argparse.SUPPRESS)
@@ -150,16 +156,18 @@ def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     root = find_root()
     settings = load_settings(root)
+    if a.no_defer:
+        settings["defer_ocr"] = ""
     drives = drives_from(root, a.drive)
     cmd = a.command
     echo_json = a.json
 
     log_path = None
-    if (cmd in ("build", "update", "rebuild", "verify") or (cmd == "clone" and not a.plan)) \
+    if (cmd in ("build", "update", "rebuild", "verify") or (cmd in ("clone", "ocr") and not a.plan)) \
             and not a.no_log_file:
         log_path = root / "run" / "logs" / "index" / f"{time.strftime('%Y%m%d-%H%M%S')}-{cmd}.log"
     log = Log(log_path)
-    if cmd == "clone" and echo_json:
+    if cmd in ("clone", "ocr") and echo_json:
         log.echo = False   # clone --json keeps stdout pure JSON (run_cli does the same)
     if cmd in LOW_PRIORITY_CMDS:
         if a.priority == "low":
@@ -206,8 +214,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"model ready: {d}")
         return 0
 
+    if cmd == "ocr" and a.plan:
+        return ocr_plan(a, drives, settings)
+
     # commands that need the embedder (config signature) -------------------------
-    need_emb = cmd in ("build", "update", "rebuild", "query", "verify", "status")
+    need_emb = cmd in ("build", "update", "rebuild", "query", "verify", "status", "ocr")
     emb, sig = None, None
     if need_emb:
         try:
@@ -216,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                                 threads=int(settings.get("index_threads", 0) or 0))
             sig = config_signature(emb)
         except FileNotFoundError as e:
-            if cmd in ("build", "update", "rebuild", "query"):
+            if cmd in ("build", "update", "rebuild", "query", "ocr"):
                 log.error(str(e))
                 return 1
             # status/verify still work without a model; they just cannot flag mismatch.
@@ -243,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def state_of(s):
         return ops.classify(s, sig)[0]
+
+    if cmd == "ocr":
+        return ocr_run(a, drives, settings, srcs, emb, log, root)
 
     if cmd == "remove":
         targets = select(srcs, a.args, "remove", 0, log, state_of)
@@ -311,6 +325,83 @@ def main(argv: list[str] | None = None) -> int:
             return 130
         if r.get("status") == "cancelled":
             return 3
+    return 1 if failed else 0
+
+
+def _ocr_targets(a, srcs):
+    want_all = not a.args or a.args == ["all"]
+    out = [s for s in srcs if (want_all or s.id in a.args) and not s.reason
+           and (s.index_dir / "state.db").is_file()]
+    return sorted(out, key=lambda s: s.id)
+
+
+def ocr_plan(a, drives, settings) -> int:
+    """index ocr --plan: read-only list of scanned PDFs still waiting for OCR."""
+    from . import ocr as ocrmod
+    srcs = discover_sources(drives, allow_unverified=a.allow_unverified, settings=settings)
+    plans = []
+    for s in _ocr_targets(a, srcs):
+        try:
+            plans.append(ocrmod.plan(s, settings))
+        except Exception as e:
+            plans.append({"source": s.id, "drive": str(s.drive), "error": f"{type(e).__name__}: {e}"})
+    if a.json:
+        print(json.dumps(plans, indent=1))
+        return 0
+    tot_a = tot_p = 0
+    for p in plans:
+        if "error" in p:
+            print(f"{p['source']}@{p['drive']}: ERROR {p['error']}")
+            continue
+        if not p["articles"]:
+            continue
+        tot_a += p["articles"]
+        tot_p += p["pages"]
+        print(f"{p['source']}@{p['drive']}: {p['articles']} PDF(s), {p['pages']} page(s); "
+              f"{p['ocr_done']} already OCR'd")
+        for c in p["candidates"]:
+            print(f"    {c.get('pages', '?'):>5} p  {c['bytes'] / (1 << 20):8.1f} MiB  {c['path']}"
+                  + ("  (cached)" if c.get("cached") else ""))
+    print(f"total: {tot_a} PDF(s), {tot_p} page(s) waiting for OCR")
+    return 0
+
+
+def ocr_run(a, drives, settings, srcs, emb, log, root) -> int:
+    from . import ocr as ocrmod
+    targets = _ocr_targets(a, srcs)
+    if not targets:
+        log.info("ocr: nothing to do (no finished index for the given sources)")
+        return 0
+    try:
+        render, recognize, info = ocrmod.real_engine(settings, root)
+    except ocrmod.OcrUnavailable as e:
+        log.error(f"ocr: {e}")
+        return 2
+    stopper = Stopper()
+    stopper.install()
+    failed = 0
+    results = []
+    for s in targets:
+        if stopper.flag:
+            break
+        try:
+            r = ocrmod.OcrRun(s, emb, settings, log, stopper=stopper, render=render,
+                              recognize=recognize, info=info, max_articles=a.max_articles,
+                              max_pages=a.max_pages).execute()
+        except Exception as e:
+            log.error(f"{s.label}: OCR failed: {type(e).__name__}: {e}")
+            failed += 1
+            continue
+        results.append(r)
+        log.info(f"result {json.dumps(r)}")
+        if r.get("status") == "interrupted":
+            return 130
+        if r.get("status") == "cancelled":
+            return 3
+        if r.get("status") in ("partial", "busy", "stale"):
+            failed += 1
+    if a.json:
+        print(json.dumps(results, indent=1))
     return 1 if failed else 0
 
 

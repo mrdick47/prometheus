@@ -1,10 +1,10 @@
 # Prometheus front door (BAC-259): one command for indexes, clones, chains, OCR, the Kiwix
-# web server and the local AI. Run from the drive it should act on, e.g. J:\scripts\prom.ps1.
+# web server and the local AI. Run from the drive it should act on, e.g. J:\scripts\torch.ps1.
 #
-#   .\scripts\prom.ps1 help
+#   .\scripts\torch.ps1 help
 #
 # If script execution is blocked:
-#   powershell -ExecutionPolicy Bypass -File J:\scripts\prom.ps1 status
+#   powershell -ExecutionPolicy Bypass -File J:\scripts\torch.ps1 status
 $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
@@ -12,11 +12,11 @@ $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
 
 function Show-Help {
 @"
-Prometheus - usage: prom.ps1 <verb> [arguments]          (drive root: $Root)
+Prometheus - usage: torch.ps1 <verb> [arguments]          (drive root: $Root)
 
 Indexes (same arguments as scripts\index.ps1; long jobs run at BelowNormal by default)
   status | jobs                                what is built, stale, running
-  build | update | rebuild <source...|all>     e.g. prom.ps1 update armypubs_en_all
+  build | update | rebuild <source...|all>     e.g. torch.ps1 update armypubs_en_all
   verify <source...|all> [--deep] [--drive I:\]
   pause | resume | cancel <source...|all>      control a running build/update/clone/ocr
   query "<text>" [-k 5]                        search the indexes from the console
@@ -150,8 +150,8 @@ function Get-DetachedCmdLine([string]$File, [string[]]$ArgList, [string]$LogBase
     return 'cmd.exe /d /s /c "' + ($parts -join ' ') + '"'
 }
 function Start-DetachedWin32([string]$File, [string[]]$ArgList, [string]$LogBase, [string]$WorkDir, [hashtable]$EnvVars) {
-    # Win32_Process.Create, as `prom chain start` does: the WMI service creates the process, so it
-    # inherits none of our handles and `prom kiwix start | more` or a captured run returns at once
+    # Win32_Process.Create, as `torch chain start` does: the WMI service creates the process, so it
+    # inherits none of our handles and `torch kiwix start | more` or a captured run returns at once
     # (Start-Process passed our stdout pipe on to the server and the caller waited until it exited).
     # cmd.exe does the log redirection; PriorityClass 16384 = BelowNormal, which the server inherits;
     # ShowWindow 0 = hidden. The new process gets the user's saved environment, not this session's,
@@ -283,7 +283,7 @@ function Invoke-Kiwix([string[]]$A) {
             Write-Host ("kiwix-serve for {0}: {1}; {2} {3}" -f $drive, $(if ($procId) { "PID $procId" } else { 'no PID' }), $url, $(if ($ok) { 'answers' } else { 'does not answer' }))
             return $(if ($ok) { 0 } else { 1 })
         }
-        default { Write-Host 'usage: prom.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan]'; return 2 }
+        default { Write-Host 'usage: torch.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan]'; return 2 }
     }
 }
 
@@ -308,7 +308,7 @@ function Invoke-Ai([string[]]$A) {
             $rpid = Start-Detached $py $args2 (Join-Path $logDir 'rag-console') $ScriptDir $renv   # start-up errors land here
             Set-Content -LiteralPath $pidFile -Value $rpid
             for ($i = 0; $i -lt 240 -and -not (Test-Http "$url/health"); $i++) { Start-Sleep -Milliseconds 500 }
-            if (-not (Test-Http "$url/health")) { Write-Host "RAG did not start; see $logDir\rag.log and rag-console.log.err, or run it in the foreground: prom.ps1 ai serve"; return 1 }
+            if (-not (Test-Http "$url/health")) { Write-Host "RAG did not start; see $logDir\rag.log and rag-console.log.err, or run it in the foreground: torch.ps1 ai serve"; return 1 }
             Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
             $tier = Get-Opt $A '-Tier'
             if ($tier) {
@@ -339,7 +339,7 @@ function Invoke-Ai([string[]]$A) {
             $k = Get-Opt $A '-K' '5'
             $only = Get-Opt $A '-Source'
             $text = (Get-Rest ($A | Select-Object -Skip 1) @('-k', '-source') @()) -join ' '
-            if (-not $text) { Write-Host 'usage: prom.ps1 ai query "<text>" [-K 5] [-Source a,b]'; return 2 }
+            if (-not $text) { Write-Host 'usage: torch.ps1 ai query "<text>" [-K 5] [-Source a,b]'; return 2 }
             if (Test-Http "$url/health") {
                 $u = "$url/query?k=$k&q=" + [uri]::EscapeDataString($text)
                 if ($only) { $u += "&source=$only" }
@@ -358,14 +358,14 @@ function Invoke-Ai([string[]]$A) {
             Write-Host '(RAG server not running; searching directly)'
             return (Invoke-Index @('query', $text, '-k', $k))
         }
-        default { Write-Host 'usage: prom.ps1 ai start|stop|status|query|serve'; return 2 }
+        default { Write-Host 'usage: torch.ps1 ai start|stop|status|query|serve'; return 2 }
     }
 }
 
 # ---- clone (plan -> confirm -> clone -> verify) -------------------------------------------
 function Invoke-Clone([string[]]$A) {
     $to = Get-Opt $A '-To'
-    if (-not $to) { Write-Host 'usage: prom.ps1 clone -To I:\ [-Yes] [-NoVerify] [source...]'; return 2 }
+    if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [source...]'; return 2 }
     $to = Get-DriveRoot $to
     $srcs = Get-Rest $A @('-to') @('-yes', '-noverify')
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to, '--plan'))
@@ -384,7 +384,7 @@ function Invoke-Clone([string[]]$A) {
 # ---- chain ----------------------------------------------------------------------------
 function Invoke-Chain([string[]]$A) {
     $sub = if ($A.Count) { $A[0].ToLower() } else { 'help' }
-    $chainPs1 = Join-Path $ScriptDir 'prom-chain.ps1'
+    $chainPs1 = Join-Path $ScriptDir 'torch-chain.ps1'
     $base = Join-Path $Root 'run\chains'
     switch ($sub) {
         'start' {
@@ -405,7 +405,7 @@ function Invoke-Chain([string[]]$A) {
             Set-Content -LiteralPath (Join-Path $dir 'launcher.pid') -Value $r.ProcessId
             Write-Host "chain started detached at BelowNormal: launcher PID $($r.ProcessId)"
             Write-Host "  status: $dir\status.json   log: $dir\chain.log"
-            Write-Host "  check:  prom.ps1 chain status    stop before next step: prom.ps1 chain stop"
+            Write-Host "  check:  torch.ps1 chain status    stop before next step: torch.ps1 chain stop"
             return 0
         }
         { $_ -in 'status', 'stop' } {
@@ -418,7 +418,7 @@ function Invoke-Chain([string[]]$A) {
             if ($sub -eq 'stop') {
                 Set-Content -LiteralPath (Join-Path $dir 'STOP') -Value (Get-Date -Format s)
                 Write-Host "STOP file written: the chain stops before its next step ($dir)."
-                Write-Host "To stop the running step too: prom.ps1 pause all  (or cancel all)"
+                Write-Host "To stop the running step too: torch.ps1 pause all  (or cancel all)"
                 return 0
             }
             $st = Join-Path $dir 'status.json'
@@ -441,7 +441,7 @@ function Invoke-Chain([string[]]$A) {
 
 # ---- dispatch -------------------------------------------------------------------------
 $verb = if ($args.Count) { "$($args[0])".ToLower() } else { 'help' }
-# `prom.ps1 chain start -Update a,b` hands PowerShell an array for a,b: keep it as "a,b"
+# `torch.ps1 chain start -Update a,b` hands PowerShell an array for a,b: keep it as "a,b"
 $rest = @($args | Select-Object -Skip 1 | ForEach-Object { if ($_ -is [array]) { $_ -join ',' } else { "$_" } })
 $code = 0
 switch ($verb) {

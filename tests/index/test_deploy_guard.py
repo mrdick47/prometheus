@@ -26,15 +26,24 @@ def test_repo_clone_conf_matches_the_deployed_preset():
 
 
 def test_deploy_set_is_scripts_only():
-    assert g.outside_deploy_set(["scripts/prom.ps1", "scripts\\prometheus_index\\rag.py",
-                                 "./scripts/prom.cmd"]) == []
+    assert g.outside_deploy_set(["scripts/torch.ps1", "scripts\\prometheus_index\\rag.py",
+                                 "./scripts/torch.cmd"]) == []
     assert g.outside_deploy_set(["config/clone.conf", "config\\index.conf", "README.md",
                                  "scripts/../config/clone.conf", "J:/config/clone.conf"]) == [
         "config/clone.conf", "config\\index.conf", "README.md", "scripts/../config/clone.conf",
         "J:/config/clone.conf"]
-    assert g.main(["files", "scripts/prom.ps1"]) == 0
-    assert g.main(["files", "scripts/prom.ps1", "config/clone.conf"]) == 1
+    assert g.main(["files", "scripts/torch.ps1"]) == 0
+    assert g.main(["files", "scripts/torch.ps1", "config/clone.conf"]) == 1
     assert g.main([]) == 2
+
+
+def test_files_check_covers_removals_of_renamed_scripts():
+    # the prom -> torch rename deletes the old front door from J:\scripts after the backup; the
+    # same scripts/-only rule must allow that and still refuse deleting anything outside scripts/
+    removed = ["scripts/prom.cmd", "scripts/prom.ps1", "scripts/prom-chain.ps1"]
+    assert g.main(["files", *removed]) == 0
+    assert all(not (REPO / p).exists() for p in removed)          # really gone from the repo
+    assert g.main(["files", "scripts/prom.cmd", "config/prometheus.conf"]) == 1
 
 
 BASE = "[clone]\nsources=a, b\nlayout=standalone\nbudget_gb=0\nheadroom_gb=25\n"

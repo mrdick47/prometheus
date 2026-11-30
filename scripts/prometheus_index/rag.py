@@ -2,7 +2,7 @@
 
     python -m prometheus_index.rag [--host 127.0.0.1] [--port 8082] [--drive I:\\] [-k 5]
 
-Started and stopped by ``scripts\\prom.ps1 ai start|stop|status``. Standard library only
+Started and stopped by ``scripts\\torch.ps1 ai start|stop|status``. Standard library only
 (http.server); the embedding model is loaded once at start-up.
 
   GET /  or /health          {"ok": true, "sources": N, "model": ..., "llm": bool}
@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kiwix-url", help="base URL of kiwix-serve for article links "
                                        "(default http://127.0.0.1:KIWIX_PORT)")
     p.add_argument("--llm-url", help="OpenAI-compatible server (default http://127.0.0.1:LLAMAFILE_PORT)")
-    p.add_argument("--log", help="append output and the access log to this file (prom.ps1 ai start "
+    p.add_argument("--log", help="append output and the access log to this file (torch.ps1 ai start "
                                  "uses run\\logs\\rag.log)")
     a = p.parse_args(argv)
     if a.log:

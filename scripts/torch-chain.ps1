@@ -1,9 +1,9 @@
 # Prometheus chain runner (BAC-259): build/rebuild/update/OCR -> meta check -> deep verify ->
 # clone plan gate -> clone -> deep verify of the target. Generalised from the 2026-11-29
 # rebuild-clone run-chain.ps1. Normally started detached at BelowNormal by
-#   prom.ps1 chain start <options>
+#   torch.ps1 chain start <options>
 # which creates the chain directory (run\chains\<name>-<time>) and passes -Dir.
-# Each index step is its own `index` process at --priority low, so prom.ps1 pause|resume|cancel all
+# Each index step is its own `index` process at --priority low, so torch.ps1 pause|resume|cancel all
 # work as usual. A STOP file in the chain directory stops the chain before its next step.
 param(
     [string]$Dir,
@@ -26,7 +26,7 @@ param(
 )
 if ($Help -or -not $Dir) {
 @"
-prom.ps1 chain start [options]      (runs this script detached at BelowNormal)
+torch.ps1 chain start [options]      (runs this script detached at BelowNormal)
 
   -Build a,b        build these sources (step 1)
   -Rebuild a,b      rebuild from scratch (step 2)
@@ -49,7 +49,7 @@ prom.ps1 chain start [options]      (runs this script detached at BelowNormal)
   -Name nightly     chain directory name prefix
 
   Files in the chain directory: status.json (state, step, exit codes), chain.log (all output),
-  STOP (create it - or run prom.ps1 chain stop - to stop before the next step).
+  STOP (create it - or run torch.ps1 chain stop - to stop before the next step).
   Exit: 0 finished (see status.json state), 1 stopped by a gate/failure/STOP, 2 refused to start.
 "@
     if ($Help) { exit 0 } else { exit 2 }

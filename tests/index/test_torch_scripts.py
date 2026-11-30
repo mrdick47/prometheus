@@ -1,4 +1,4 @@
-"""BAC-259: end-to-end runs of scripts/prom.ps1 and scripts/prom-chain.ps1 under PowerShell 7
+"""BAC-259: end-to-end runs of scripts/torch.ps1 and scripts/torch-chain.ps1 under PowerShell 7
 (pwsh) on a throwaway J:/I: pair with a hash embedder. Skipped when pwsh is not installed.
 Windows-only parts (detached Win32_Process launch, kiwix-serve.exe) are not exercised here."""
 import json
@@ -45,7 +45,7 @@ class Drives:
 
     def chain(self, name, *args):
         d = self.j.root / "run" / "chains" / name
-        r = self.ps("prom-chain.ps1", "-Dir", d, *args)
+        r = self.ps("torch-chain.ps1", "-Dir", d, *args)
         st = json.loads((d / "status.json").read_text(encoding="utf-8-sig")) if (d / "status.json").exists() else None
         log = (d / "chain.log").read_text() if (d / "chain.log").exists() else ""
         return r, st, log
@@ -101,24 +101,24 @@ def test_stop_file_and_refuse_second_start(drives):
     r, _, log = drives.chain("stopme", "-Update", "alpha_en")
     assert r.returncode == 2 and "status.json exists" in log
     assert drives.chain("bad", "-AllowErrors", "alpha_en")[0].returncode == 2
-    assert drives.ps("prom-chain.ps1", "-Help").returncode == 0
+    assert drives.ps("torch-chain.ps1", "-Help").returncode == 0
 
 
-def test_prom_passthrough_and_clone_with_confirmation(drives):
-    r = drives.ps("prom.ps1", "status")
+def test_torch_passthrough_and_clone_with_confirmation(drives):
+    r = drives.ps("torch.ps1", "status")
     assert r.returncode == 0 and "alpha_en" in r.stdout
-    r = drives.ps("prom.ps1", "clone", "-To", drives.i.root, "alpha_en", stdin="n\n")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "alpha_en", stdin="n\n")
     assert r.returncode == 0 and "cancelled; nothing copied" in r.stdout and not on_i(drives, "alpha_en")
-    r = drives.ps("prom.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
     assert r.returncode == 0, r.stdout + r.stderr
     assert on_i(drives, "alpha_en") and not on_i(drives, "bravo_en")
     assert "deep verify of" in r.stdout
-    r = drives.ps("prom.ps1", "clone")
+    r = drives.ps("torch.ps1", "clone")
     assert r.returncode == 2 and "usage" in r.stdout
 
 
-def test_prom_ai_query_falls_back_to_direct_search(drives):
-    r = drives.ps("prom.ps1", "ai", "query", "alpha2", "fact", "-K", "2")
+def test_torch_ai_query_falls_back_to_direct_search(drives):
+    r = drives.ps("torch.ps1", "ai", "query", "alpha2", "fact", "-K", "2")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "RAG server not running" in r.stdout and "alpha_en" in r.stdout
 
@@ -130,25 +130,25 @@ def free_port():
         return s.getsockname()[1]
 
 
-def test_prom_ai_start_status_query_stop(drives, monkeypatch):
+def test_torch_ai_start_status_query_stop(drives, monkeypatch):
     monkeypatch.setenv("RAG_PORT", str(free_port()))
     monkeypatch.setenv("KIWIX_PORT", "18080")
     monkeypatch.setenv("LLAMAFILE_PORT", str(free_port()))
     try:
-        r = drives.ps("prom.ps1", "ai", "start")
+        r = drives.ps("torch.ps1", "ai", "start")
         assert r.returncode == 0 and "RAG PID" in r.stdout, r.stdout + r.stderr
         assert (drives.j.root / "run" / "rag.pid").is_file()
-        r = drives.ps("prom.ps1", "ai", "status")
+        r = drives.ps("torch.ps1", "ai", "status")
         assert r.returncode == 0 and "up;" in r.stdout and "down (optional)" in r.stdout
-        r = drives.ps("prom.ps1", "ai", "query", "alpha2", "fact", "-K", "2", "-Source", "alpha_en")
+        r = drives.ps("torch.ps1", "ai", "query", "alpha2", "fact", "-K", "2", "-Source", "alpha_en")
         assert r.returncode == 0 and "[1]" in r.stdout and "alpha_en" in r.stdout
         assert "http://127.0.0.1:18080/content/alpha_en_2026-01/A/alpha2" in r.stdout
         assert "RAG server not running" not in r.stdout
     finally:
-        r = drives.ps("prom.ps1", "ai", "stop")
+        r = drives.ps("torch.ps1", "ai", "stop")
     assert r.returncode == 0 and "RAG: stopped" in r.stdout
     assert not (drives.j.root / "run" / "rag.pid").exists()
-    assert drives.ps("prom.ps1", "ai", "status").returncode == 1
+    assert drives.ps("torch.ps1", "ai", "status").returncode == 1
     assert "GET /query" in (drives.j.root / "run" / "logs" / "rag.log").read_text()
 
 
@@ -156,7 +156,7 @@ KIWIX = os.environ.get("PROMETHEUS_TEST_KIWIX_DIR")   # dir with kiwix-serve + k
 
 
 @pytest.mark.skipif(not KIWIX, reason="set PROMETHEUS_TEST_KIWIX_DIR to a kiwix-tools 3.8 directory")
-def test_prom_kiwix_start_status_refresh_stop(drives, tmp_path):
+def test_torch_kiwix_start_status_refresh_stop(drives, tmp_path):
     import urllib.request
     bin_dir = drives.i.root / "apps" / "windows-x86_64"   # serve the I: drive from J:'s scripts
     bin_dir.mkdir(parents=True)
@@ -164,42 +164,42 @@ def test_prom_kiwix_start_status_refresh_stop(drives, tmp_path):
         (bin_dir / f"{n}.exe").symlink_to(Path(KIWIX) / n)
     port = str(free_port())
     try:
-        r = drives.ps("prom.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port)
+        r = drives.ps("torch.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port)
         assert r.returncode == 0 and "building library.xml from 2 ZIMs" in r.stdout, r.stdout + r.stderr
         xml = drives.i.root / "run" / "kiwix" / "library.xml"
         assert xml.is_file() and xml.read_text().count("<book ") == 2
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/content/alpha_en_2026-01/A/alpha2", timeout=10) as u:
             assert b"alpha2" in u.read()
-        r = drives.ps("prom.ps1", "kiwix", "status", "-Drive", drives.i.root, "-Port", port)
+        r = drives.ps("torch.ps1", "kiwix", "status", "-Drive", drives.i.root, "-Port", port)
         assert r.returncode == 0 and "answers" in r.stdout
-        assert "already running" in drives.ps("prom.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port).stdout
+        assert "already running" in drives.ps("torch.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port).stdout
     finally:
-        r = drives.ps("prom.ps1", "kiwix", "stop", "-Drive", drives.i.root)
+        r = drives.ps("torch.ps1", "kiwix", "stop", "-Drive", drives.i.root)
     assert "kiwix-serve: stopped" in r.stdout
-    assert drives.ps("prom.ps1", "kiwix", "status", "-Drive", drives.i.root, "-Port", port).returncode == 1
+    assert drives.ps("torch.ps1", "kiwix", "status", "-Drive", drives.i.root, "-Port", port).returncode == 1
     # a restart with the same ZIM set reuses library.xml
     try:
-        r = drives.ps("prom.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port)
+        r = drives.ps("torch.ps1", "kiwix", "start", "-Drive", drives.i.root, "-Port", port)
         assert r.returncode == 0 and "library.xml is current (2 ZIMs)" in r.stdout
     finally:
-        drives.ps("prom.ps1", "kiwix", "stop", "-Drive", drives.i.root)
+        drives.ps("torch.ps1", "kiwix", "stop", "-Drive", drives.i.root)
 
 
 def test_paths_with_spaces_are_quoted_once(tmp_path, monkeypatch):
     """CoS review of #11: --library/--log/--drive values are quoted only when they need it."""
     d = Drives(tmp_path / "with space")
-    src = (d.j.root / "scripts" / "prom.ps1").read_text()
+    src = (d.j.root / "scripts" / "torch.ps1").read_text()
     assert '"`"$xml`""' not in src and "@('--library', $xml," in src
     monkeypatch.setenv("RAG_PORT", str(free_port()))
     monkeypatch.setenv("LLAMAFILE_PORT", str(free_port()))
     try:
-        r = d.ps("prom.ps1", "ai", "start")
+        r = d.ps("torch.ps1", "ai", "start")
         assert r.returncode == 0 and "RAG PID" in r.stdout, r.stdout + r.stderr
         log = d.j.root / "run" / "logs" / "rag.log"
         assert log.is_file() and "RAG listening" in log.read_text()
         assert not any(p.name.startswith('"') for p in (d.j.root / "run" / "logs").iterdir())
     finally:
-        d.ps("prom.ps1", "ai", "stop")
+        d.ps("torch.ps1", "ai", "stop")
     if KIWIX:
         bin_dir = d.j.root / "apps" / "windows-x86_64"
         bin_dir.mkdir(parents=True)
@@ -207,17 +207,17 @@ def test_paths_with_spaces_are_quoted_once(tmp_path, monkeypatch):
             (bin_dir / f"{n}.exe").symlink_to(Path(KIWIX) / n)
         port = str(free_port())
         try:
-            r = d.ps("prom.ps1", "kiwix", "start", "-Port", port)
+            r = d.ps("torch.ps1", "kiwix", "start", "-Port", port)
             assert r.returncode == 0 and "serving" in r.stdout, r.stdout + r.stderr
         finally:
-            d.ps("prom.ps1", "kiwix", "stop")
+            d.ps("torch.ps1", "kiwix", "stop")
 
 
 # ---- BAC-259 follow-up: detached start through Win32_Process.Create ------------------------
 
 WIN32_HARNESS = r"""
-param($Prom, $OutFile)
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Prom, [ref]$null, [ref]$null)
+param($Torch, $OutFile)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Torch, [ref]$null, [ref]$null)
 foreach ($n in 'ConvertTo-WinArg', 'Get-DetachedCmdLine', 'Start-DetachedWin32', 'Get-ChildEnv') {
     $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
     . ([scriptblock]::Create($f.Extent.Text))
@@ -294,7 +294,7 @@ def test_win32_create_command_line_pid_and_priority(tmp_path):
     h = tmp_path / "h.ps1"
     h.write_text(WIN32_HARNESS)
     out = tmp_path / "out.json"
-    r = subprocess.run([PWSH, "-NoProfile", "-File", str(h), str(REPO / "scripts" / "prom.ps1"), str(out)],
+    r = subprocess.run([PWSH, "-NoProfile", "-File", str(h), str(REPO / "scripts" / "torch.ps1"), str(out)],
                        capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
     o = json.loads(out.read_text(encoding="utf-8-sig"))
@@ -329,7 +329,7 @@ def test_win32_create_command_line_pid_and_priority(tmp_path):
 
 
 def test_kiwix_and_ai_start_use_the_detached_launcher():
-    src = (REPO / "scripts" / "prom.ps1").read_text()
+    src = (REPO / "scripts" / "torch.ps1").read_text()
     assert "Start-Hidden" not in src
     assert src.count("Start-Detached $tools.Serve") == 1 and src.count("Start-Detached $py $args2") == 1
     assert src.count("Start-Process @sp") == 1                # only the non-Windows branch
@@ -338,7 +338,7 @@ def test_kiwix_and_ai_start_use_the_detached_launcher():
 
 
 def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
-    """A captured/piped `prom ai start` must return while the server keeps running."""
+    """A captured/piped `torch ai start` must return while the server keeps running."""
     import time
     import urllib.request
     port = free_port()
@@ -347,7 +347,7 @@ def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
     env = dict(os.environ, PROMETHEUS_PYTHON=sys.executable)
     env.pop("PYTHONPATH", None)
     t = time.monotonic()
-    p = subprocess.Popen([PWSH, "-NoProfile", "-File", str(drives.j.root / "scripts" / "prom.ps1"), "ai", "start"],
+    p = subprocess.Popen([PWSH, "-NoProfile", "-File", str(drives.j.root / "scripts" / "torch.ps1"), "ai", "start"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     try:
         out, _ = p.communicate(timeout=120)                    # EOF on the pipe = nobody holds it
@@ -363,4 +363,4 @@ def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
             assert os.getpriority(os.PRIO_PROCESS, pid) > 0       # BelowNormal = niced (or inherited nice)
     finally:
         p.kill() if p.poll() is None else None
-        drives.ps("prom.ps1", "ai", "stop", "-Drive", drives.j.root)
+        drives.ps("torch.ps1", "ai", "stop", "-Drive", drives.j.root)

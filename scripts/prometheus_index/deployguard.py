@@ -1,0 +1,81 @@
+"""Deploy guard (BAC-260): what a deploy may copy, and config changes it must refuse.
+
+    python -m prometheus_index.deployguard files <repo-relative path>...
+        exit 0 when every path is inside the deploy set (scripts/ only), else 1 and the
+        offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
+        is never deployed: drive configs are changed on purpose, one key at a time.
+    python -m prometheus_index.deployguard clone-conf <deployed clone.conf> <candidate>
+        exit 0 when the candidate is not weaker than the deployed file, else 1 with reasons:
+        a lower headroom_gb, a higher (or newly non-zero) budget_gb, or a different layout.
+
+Both checks only read files.
+"""
+from __future__ import annotations
+
+import configparser
+import sys
+from pathlib import Path, PurePosixPath
+
+DEPLOY_ROOTS = ("scripts/",)
+NEVER_DEPLOY = ("config/",)
+DEFAULT_HEADROOM_GB = 10.0   # clone.load_preset's default when the key is missing
+
+
+def norm(path: str) -> str:
+    p = str(PurePosixPath(path.replace("\\", "/")))
+    return p[2:] if p.startswith("./") else p
+
+
+def outside_deploy_set(paths: list[str]) -> list[str]:
+    """Paths a deploy must not copy (anything not under scripts/, and always config/)."""
+    bad = []
+    for raw in paths:
+        p = norm(raw)
+        if (p.startswith(NEVER_DEPLOY) or ".." in PurePosixPath(p).parts
+                or not p.startswith(DEPLOY_ROOTS)):
+            bad.append(raw)
+    return bad
+
+
+def read_clone(text: str) -> dict:
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_string(text)
+    c = dict(cp.items("clone")) if cp.has_section("clone") else {}
+    return {"layout": (c.get("layout") or "auto").strip().lower(),
+            "budget_gb": float(c.get("budget_gb") or 0),
+            "headroom_gb": float(c.get("headroom_gb") or DEFAULT_HEADROOM_GB),
+            "sources": [x.strip() for x in (c.get("sources") or "").split(",") if x.strip()]}
+
+
+def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
+    """Reasons the candidate clone.conf would weaken the deployed one (empty = acceptable)."""
+    d, c = read_clone(deployed), read_clone(candidate)
+    why = []
+    if c["headroom_gb"] < d["headroom_gb"]:
+        why.append(f"headroom_gb would drop from {d['headroom_gb']:g} to {c['headroom_gb']:g}")
+    if c["layout"] != d["layout"]:
+        why.append(f"layout would change from {d['layout']} to {c['layout']}")
+    if (d["budget_gb"] == 0 and c["budget_gb"] != 0) or (d["budget_gb"] and c["budget_gb"] > d["budget_gb"]):
+        why.append(f"budget_gb would change from {d['budget_gb']:g} to {c['budget_gb']:g}")
+    return why
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["files"] and len(argv) > 1:
+        bad = outside_deploy_set(argv[1:])
+        for b in bad:
+            print(f"REFUSED (not in the deploy set, which is scripts/ only): {b}")
+        return 1 if bad else 0
+    if argv[:1] == ["clone-conf"] and len(argv) == 3:
+        why = clone_conf_weakens(Path(argv[1]).read_text(encoding="utf-8"),
+                                 Path(argv[2]).read_text(encoding="utf-8"))
+        for w in why:
+            print(f"REFUSED: {w}")
+        return 1 if why else 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

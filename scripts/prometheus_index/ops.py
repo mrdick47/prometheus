@@ -95,6 +95,8 @@ def status(drives, settings, emb_sig: str | None, allow_unverified=False, as_jso
                 state = "none (unverified)"
         elif s.reason:
             note = s.reason
+        elif s.deferred:
+            note = "defer_ocr: update/rebuild/ocr need --no-defer"
         if state == "cap-stale":
             note = (f"{info.get('cap_stuck', 0)} article(s) truncated at cap "
                     f"{info.get('max_chunks')}; run index update {s.id}")

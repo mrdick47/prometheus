@@ -32,7 +32,11 @@ torch.ps1 chain start [options]      (runs this script detached at BelowNormal)
   -Build a,b        build these sources (step 1)
   -Rebuild a,b      rebuild from scratch (step 2)
   -Update a,b       update (step 3)              'all' works for any of these
-  -Ocr a,b          OCR pass for scanned PDFs (step 4); add -NoDefer for defer_ocr sources
+  -Ocr a,b          OCR pass for scanned PDFs (step 4)
+  -NoDefer          include defer_ocr sources (index.conf; Survivor Library) in steps 1-4:
+                    passes --no-defer to build, rebuild, update and ocr. Without it the chain
+                    refuses to start when one of those steps names a deferred source.
+                    Phase 2: -Build ...,survivorlibrary.com_en_all -Ocr survivorlibrary.com_en_all -NoDefer
   -AllowErrors src=N,src2=M
                     accept exactly N extraction errors for src in the meta check (step 5);
                     any other source with errors>0 stops the chain
@@ -77,9 +81,32 @@ foreach ($a in (L $AllowErrors)) {
 }
 $Touched = @($Build + $Rebuild + $Update + $Ocr | Select-Object -Unique)
 
+function Get-DeferList {
+    # defer_ocr from config\index.conf (the indexer's default when the key is absent)
+    $f = Join-Path $Root 'config\index.conf'
+    $v = 'survivorlibrary.com_en_all'
+    if (Test-Path -LiteralPath $f) {
+        foreach ($line in Get-Content -LiteralPath $f) {
+            if ($line -match '^\s*defer_ocr\s*[=:]\s*(.*)$') { $v = $Matches[1] }
+        }
+    }
+    return ,@($v -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$DeferArgs = @(); if ($NoDefer) { $DeferArgs = @('--no-defer') }
+if (-not $NoDefer -and -not $SelfTest) {
+    $defer = Get-DeferList
+    $hit = @(@($Build + $Rebuild + $Update + $Ocr) | Where-Object { $s = $_; $s -ne 'all' -and @($defer | Where-Object { $s -eq $_ -or $s.StartsWith($_) }).Count } | Select-Object -Unique)
+    if ($hit.Count) {
+        New-Item -ItemType Directory -Force $Dir | Out-Null
+        Add-Content -Path $Log -Value "[$((Get-Date).ToString('s'))] refused: $($hit -join ', ') is in defer_ocr (config\index.conf); add -NoDefer to build/OCR it on purpose"
+        Write-Host "refused: $($hit -join ', ') is in defer_ocr (config\index.conf); add -NoDefer to build/OCR it on purpose"
+        exit 2
+    }
+}
+
 $st = [ordered]@{ chain = (Split-Path -Leaf $Dir); launcher_pid = $PID; started = (Get-Date).ToString('s');
     state = 'running'; step = ''; source = ''; step_started = ''; exit_codes = [ordered]@{}; message = '';
-    start_at = $StartAt; selftest = [bool]$SelfTest; touched = $Touched; clone_to = $CloneTo;
+    start_at = $StartAt; selftest = [bool]$SelfTest; no_defer = [bool]$NoDefer; touched = $Touched; clone_to = $CloneTo;
     expect_copy = $ExpectCopy; allowed_errors = $Allowed; self_retrieval_only = @() }
 function Save-Status { $tmp = "$Status.tmp"; ($st | ConvertTo-Json -Depth 6) | Set-Content -Path $tmp -Encoding UTF8; Move-Item -Force $tmp $Status }
 function W($m) { $l = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $m"; Add-Content -Path $Log -Value $l }
@@ -164,7 +191,7 @@ if (Test-Path $Status) {
     Move-Item -Force $Status (Join-Path $Dir ("status-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
 }
 W "chain start: launcher PID $PID, root $Root, StartAt $StartAt, SelfTest $([bool]$SelfTest)"
-W "touched: $($Touched -join ',')  clone-to: $CloneTo  expect-copy: $($ExpectCopy -join ',')  allow-errors: $(($Allowed.Keys | ForEach-Object { "$_=$($Allowed[$_])" }) -join ',')"
+W "touched: $($Touched -join ',')  no-defer: $([bool]$NoDefer)  clone-to: $CloneTo  expect-copy: $($ExpectCopy -join ',')  allow-errors: $(($Allowed.Keys | ForEach-Object { "$_=$($Allowed[$_])" }) -join ',')"
 Save-Status
 
 # 0. nothing else may be running
@@ -180,11 +207,10 @@ if ($SeedTarget -and $CloneTo -and -not $SelfTest -and $StartAt -le 10) {
 }
 
 if (-not $SelfTest) {
-    Run-Index 1 'build' 'build' $Build
-    Run-Index 2 'rebuild' 'rebuild' $Rebuild
-    Run-Index 3 'update' 'update' $Update
-    $ocrExtra = @(); if ($NoDefer) { $ocrExtra = @('--no-defer') }
-    Run-Index 4 'ocr' 'ocr' $Ocr $ocrExtra
+    Run-Index 1 'build' 'build' $Build $DeferArgs
+    Run-Index 2 'rebuild' 'rebuild' $Rebuild $DeferArgs
+    Run-Index 3 'update' 'update' $Update $DeferArgs
+    Run-Index 4 'ocr' 'ocr' $Ocr $DeferArgs
 }
 
 $TouchedIds = Expand-All $Touched

@@ -9,6 +9,8 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
+. (Join-Path $ScriptDir 'lib\drive-tools.ps1')
+. (Join-Path $ScriptDir 'lib\kiwix-firewall.ps1')
 
 function Show-Help {
 @"
@@ -23,7 +25,18 @@ Indexes (same arguments as scripts\index.ps1; long jobs run at BelowNormal by de
   ocr --plan | ocr <source...|all>             OCR scanned PDFs (needs Tesseract, docs\INDEX.md)
 
 Copy to another drive
-  clone -To I:\ [-Yes] [-NoVerify] [source...] plan, confirm, clone, then deep-verify the target
+  clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]
+                    plan, confirm, clone, deep-verify the target, then carry + seed the drive tools
+
+Drive tools (Python, Tesseract, kiwix-tools, 7-Zip: pinned, hash-checked, from <drive>\apps)
+  seed [-Drive I:\]                            install them offline from apps\_offline
+  tools status [-Drive I:\] [-Verify]          installed vs pinned; -Verify re-hashes the files
+  tools fetch [tool...]                        download the pinned artifacts into apps\_offline
+  tools update --check | --plan                newer upstream versions | what an update would do
+  tools update [tool...] [-Yes]                plan, y/N, stage, verify, swap (keeps <tool>.prev)
+  tools rollback <tool>                        back to <tool>.prev
+  tools carry -To I:\                          copy apps\_offline to another drive (then: seed -Drive I:\)
+  tools compare-venv                           run\venv-index package versions vs the pinned wheels
 
 Long unattended runs (detached, BelowNormal, status.json + chain.log + STOP file)
   chain start [options]     e.g. chain start -Update a,b -CloneTo I:\ -ExpectCopy a,b
@@ -35,6 +48,8 @@ Kiwix web server (browse and full-text search the ZIMs in a web browser)
   kiwix start [-Drive J:\] [-Port 8080] [-Lan]  -Lan: all IPv4 interfaces (firewall rule needed)
   kiwix stop  [-Drive J:\]
   kiwix status [-Drive J:\]
+  kiwix firewall add|remove|status             the one LAN rule: inbound TCP 8080, Private
+                                               profile, LocalSubnet only (add/remove: elevated)
 
 Local AI (RAG search API on 127.0.0.1:8082; optional llamafile LLM on 8081)
   ai start [-Drive I:\] [-Tier low|mid|high]   -Tier also starts a llamafile model if present
@@ -60,14 +75,7 @@ function Get-Rest([string[]]$A, [string[]]$WithValue, [string[]]$Flags) {
     }
     return ,$out
 }
-function Get-Py {
-    if ($env:PROMETHEUS_PYTHON) { return $env:PROMETHEUS_PYTHON }
-    $venv = Join-Path $Root 'run\venv-index\Scripts\python.exe'
-    if (Test-Path $venv) { return $venv }
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw 'Python not found (expected run\venv-index; see docs\INDEX.md "Install")'
-}
+function Get-Py { return (Get-PrometheusPython $Root) }   # lib\drive-tools.ps1: drive first, loud fallbacks
 function Invoke-Index([string[]]$A) {
     $saved = $env:PYTHONPATH          # index.ps1 prepends scripts\ each call; do not let it pile up
     try { & $IndexPs1 @A | Out-Host; $rc = $LASTEXITCODE } finally { $env:PYTHONPATH = $saved }
@@ -211,8 +219,14 @@ function Start-Detached([string]$File, [string[]]$ArgList, [string]$LogBase, [st
 
 # ---- kiwix ------------------------------------------------------------------------------
 function Get-KiwixTools([string]$DriveRoot) {
-    # kiwix-serve.exe / kiwix-manage.exe under <drive>\apps\windows-x86_64, unpacked on first use
-    # from <drive>\apps\kiwix-tools_win-x86_64-*.zip (the drive ships the zip, not the exe).
+    # kiwix-serve.exe / kiwix-manage.exe from <drive>\apps\kiwix-tools (torch seed: pinned and
+    # hash-checked, with its VC++ runtime next to it). Older drives: apps\windows-x86_64, unpacked
+    # on first use from apps\kiwix-tools_win-x86_64-*.zip - said out loud.
+    $seeded = Join-Path $DriveRoot 'apps\kiwix-tools'
+    if (Test-Path -LiteralPath (Join-Path $seeded 'kiwix-serve.exe')) {
+        return @{ Serve = (Join-Path $seeded 'kiwix-serve.exe'); Manage = (Join-Path $seeded 'kiwix-manage.exe') }
+    }
+    Write-Warning "kiwix-tools: $seeded is not installed; using the legacy apps\windows-x86_64 copy (run 'torch seed')"
     $bin = Join-Path $DriveRoot 'apps\windows-x86_64'
     $serve = Join-Path $bin 'kiwix-serve.exe'
     if (-not (Test-Path -LiteralPath $serve)) {
@@ -254,6 +268,7 @@ function Update-KiwixLibrary([string]$DriveRoot, $Tools) {
 }
 function Invoke-Kiwix([string[]]$A) {
     $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
+    if ($sub -eq 'firewall') { return (Invoke-KiwixFirewall @($A | Select-Object -Skip 1) (Join-Path $ScriptDir 'torch.ps1')) }
     $drive = Get-DriveRoot (Get-Opt $A '-Drive')
     $conf = Read-Conf $drive
     $port = Get-Opt $A '-Port' $conf['KIWIX_PORT']
@@ -273,7 +288,10 @@ function Invoke-Kiwix([string[]]$A) {
             for ($i = 0; $i -lt 90 -and -not (Test-Http $url); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http $url)) { Write-Host "kiwix-serve did not answer at $url; see $logDir\kiwix-serve.log.err"; return 1 }
             Write-Host "kiwix-serve PID $kpid serving $(Join-Path $drive 'library') at $url (bound to $bind)"
-            if ($bind -eq 'ipv4') { Write-Host "LAN: http://<this-PC-IP>:$port/ works only with an inbound firewall rule for TCP $port (see README)" }
+            if ($bind -eq 'ipv4') {
+                Write-Host "LAN: http://<this-PC-IP>:$port/ works only with an inbound firewall rule for TCP $port (torch kiwix firewall status|add)"
+                if ("$port" -ne '8080') { Write-Host "note: torch kiwix firewall manages TCP 8080 only; other PCs cannot reach port $port" }
+            }
             return 0
         }
         'stop' { Stop-FromPidFile 'kiwix-serve' $pidFile; return 0 }
@@ -283,7 +301,7 @@ function Invoke-Kiwix([string[]]$A) {
             Write-Host ("kiwix-serve for {0}: {1}; {2} {3}" -f $drive, $(if ($procId) { "PID $procId" } else { 'no PID' }), $url, $(if ($ok) { 'answers' } else { 'does not answer' }))
             return $(if ($ok) { 0 } else { 1 })
         }
-        default { Write-Host 'usage: torch.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan]'; return 2 }
+        default { Write-Host 'usage: torch.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan] | kiwix firewall add|remove|status'; return 2 }
     }
 }
 
@@ -299,7 +317,8 @@ function Invoke-Ai([string[]]$A) {
             if (Get-PidFromFile $pidFile) { Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"; return 0 }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
-            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', (Join-Path $logDir 'rag.log'),
+            # loopback only: rag.py refuses any other --host, and nothing here reads PROMETHEUS_BIND
+            $args2 = @('-m', 'prometheus_index.rag', '--host', '127.0.0.1', '--port', $port, '--log', (Join-Path $logDir 'rag.log'),
                        '--kiwix-url', "http://127.0.0.1:$($conf['KIWIX_PORT'])", '--llm-url', "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])")
             $d = Get-Opt $A '-Drive'
             if ($d) { $args2 += @('--drive', (Get-DriveRoot $d)) }
@@ -312,15 +331,19 @@ function Invoke-Ai([string[]]$A) {
             Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
             $tier = Get-Opt $A '-Tier'
             if ($tier) {
-                & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host
-                if ($LASTEXITCODE -ne 0) { Write-Host 'llamafile did not start (no model?); /query works without it' }
+                # llamafile on localhost too (prometheus.conf's PROMETHEUS_BIND=0.0.0.0 is for the
+                # older launchers; the environment wins over the file)
+                $savedBind = $env:PROMETHEUS_BIND; $env:PROMETHEUS_BIND = '127.0.0.1'
+                try { & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host; $lrc = $LASTEXITCODE }
+                finally { $env:PROMETHEUS_BIND = $savedBind }
+                if ($lrc -ne 0) { Write-Host 'llamafile did not start (no model?); /query works without it' }
             }
             return 0
         }
         'serve' {
             # foreground, for debugging: Ctrl+C stops it
             $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir
-            try { & (Get-Py) -m prometheus_index.rag --port $port --kiwix-url "http://127.0.0.1:$($conf['KIWIX_PORT'])" @(Get-Rest ($A | Select-Object -Skip 1) @() @()) | Out-Host; $rc = $LASTEXITCODE }
+            try { & (Get-Py) -m prometheus_index.rag --host 127.0.0.1 --port $port --kiwix-url "http://127.0.0.1:$($conf['KIWIX_PORT'])" @(Get-Rest ($A | Select-Object -Skip 1) @() @()) | Out-Host; $rc = $LASTEXITCODE }
             finally { $env:PYTHONPATH = $saved }
             return $rc
         }
@@ -365,9 +388,18 @@ function Invoke-Ai([string[]]$A) {
 # ---- clone (plan -> confirm -> clone -> verify) -------------------------------------------
 function Invoke-Clone([string[]]$A) {
     $to = Get-Opt $A '-To'
-    if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [source...]'; return 2 }
+    if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]'; return 2 }
     $to = Get-DriveRoot $to
-    $srcs = Get-Rest $A @('-to') @('-yes', '-noverify')
+    $srcs = Get-Rest $A @('-to') @('-yes', '-noverify', '-notools')
+    if (-not (Test-Flag $A '-NoTools')) {
+        # preflight: the tools store must be complete (and fit) before any plan, copy or verify
+        $rc = Invoke-Tools @('carry', '--to', $to, '--check') $to
+        if ($rc -ne 0) {
+            Write-Host "refused before planning: no complete drive-tools store to carry to $to (exit $rc); nothing copied."
+            Write-Host "Fix it with: torch tools fetch   - or clone without the tools: torch clone -To $to -NoTools"
+            return $(if ($rc -eq 1) { 1 } else { $rc })
+        }
+    }
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to, '--plan'))
     if ($rc -ne 0) { Write-Host "plan failed (exit $rc); nothing copied"; return $rc }
     if (-not (Test-Flag $A '-Yes')) {
@@ -376,9 +408,69 @@ function Invoke-Clone([string[]]$A) {
     }
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to))
     if ($rc -ne 0) { Write-Host "clone exit $rc; resume with the same command (copies are resumable)"; return $rc }
-    if (Test-Flag $A '-NoVerify') { return 0 }
-    Write-Host "deep verify of $to ..."
-    return (Invoke-Index @('verify', 'all', '--drive', $to, '--deep'))
+    if (-not (Test-Flag $A '-NoVerify')) {
+        Write-Host "deep verify of $to ..."
+        $rc = Invoke-Index @('verify', 'all', '--drive', $to, '--deep')
+        if ($rc -ne 0) { return $rc }
+    }
+    if (Test-Flag $A '-NoTools') { return 0 }
+    # the same pinned tools on the target: apps\_offline copied (hash-checked), then seeded offline
+    Write-Host "drive tools for $to ..."
+    $rc = Invoke-Tools @('carry', '--to', $to) $to
+    if ($rc -ne 0) { Write-Host "tools carry exit $rc (run: torch tools fetch, then torch tools carry -To $to)"; return $rc }
+    return (Invoke-Tools @('seed', '--drive', $to) $to)
+}
+
+# ---- drive tools (seed / tools) ----------------------------------------------------------
+function Invoke-Tools([string[]]$A, [string]$OtherDrive = $null) {
+    $py = Get-ToolsRunner $Root $ScriptDir @($OtherDrive)
+    $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir     # the runner ignores it (._pth); others need it
+    try { & $py -m prometheus_index.tools @A | Out-Host; $rc = $LASTEXITCODE } finally { $env:PYTHONPATH = $saved }
+    return $rc
+}
+function ConvertTo-ToolsArgs([string[]]$A) {
+    # torch-style options -> prometheus_index.tools options
+    $map = @{ '-drive' = '--drive'; '-to' = '--to'; '-venv' = '--venv'; '-yes' = '--yes'; '-verify' = '--verify';
+              '-check' = '--check'; '-plan' = '--plan'; '-offline' = '--offline' }
+    $out = @()
+    for ($i = 0; $i -lt $A.Count; $i++) {
+        $k = $A[$i].ToLower()
+        if ($map.ContainsKey($k)) {
+            $out += $map[$k]
+            if ($k -in '-drive', '-to', '-venv' -and $i + 1 -lt $A.Count) { $i++; $out += (Get-DriveRoot $A[$i]) }
+        } else { $out += $A[$i] }
+    }
+    return ,$out
+}
+function Invoke-ToolsVerb([string[]]$A) {
+    $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
+    if ($sub -notin 'status', 'fetch', 'update', 'rollback', 'carry', 'compare-venv') {
+        Write-Host 'usage: torch.ps1 tools status|fetch|update|rollback|carry|compare-venv [tool...] [-Drive X:\] (torch.ps1 help)'
+        return 2
+    }
+    $rest = ConvertTo-ToolsArgs @($A | Select-Object -Skip 1)
+    $other = Get-Opt $A '-To' (Get-Opt $A '-Drive')
+    if ($other) { $other = Get-DriveRoot $other }
+    if ($sub -eq 'update' -and -not ($rest | Where-Object { $_ -in '--check', '--plan', '--yes' })) {
+        # plan (with the stale-OCR count) -> y/N here -> apply; nothing is changed before the answer
+        $rc = Invoke-Tools (@('update', '--plan') + $rest) $other
+        if ($rc -ne 0) { return $rc }
+        $py = Get-ToolsRunner $Root $ScriptDir @($other)
+        $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir
+        try { $rows = @((& $py -m prometheus_index.tools plan-json @($rest | Where-Object { $_ -ne '--offline' })) -join "`n" | ConvertFrom-Json) }
+        finally { $env:PYTHONPATH = $saved }
+        if (-not @($rows | Where-Object { $_.state -ne 'ok' }).Count) { return 0 }
+        $ans = Read-Host 'Apply this update? [y/N]'
+        if ($ans -notmatch '^[yY]') { Write-Host 'cancelled; nothing changed'; return 0 }
+        $rest += '--yes'
+    }
+    return (Invoke-Tools (@($sub) + $rest) $other)
+}
+function Invoke-Seed([string[]]$A) {
+    $d = Get-Opt $A '-Drive'
+    $drive = Get-DriveRoot $d
+    $extra = Get-Rest $A @('-drive') @()
+    return (Invoke-Tools (@('seed', '--drive', $drive) + $extra) $drive)
 }
 
 # ---- chain ----------------------------------------------------------------------------
@@ -450,6 +542,8 @@ switch ($verb) {
         $code = Invoke-Index (@($verb) + $rest)
     }
     'clone' { $code = Invoke-Clone $rest }
+    'seed' { $code = Invoke-Seed $rest }
+    'tools' { $code = Invoke-ToolsVerb $rest }
     'chain' { $code = Invoke-Chain $rest }
     'kiwix' { $code = Invoke-Kiwix $rest }
     'ai' { $code = Invoke-Ai $rest }

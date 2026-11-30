@@ -115,7 +115,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--replace", action="store_true",
                    help="clone: overwrite a different finished index on the target")
     p.add_argument("--no-defer", action="store_true",
-                   help="build/update/ocr: include sources listed in defer_ocr (index.conf)")
+                   help="build/update/rebuild/ocr: include sources listed in defer_ocr (index.conf); "
+                        "a deferred source that already has an index is used normally by "
+                        "verify, query, status and clone")
     p.add_argument("--max-pages", type=int, default=0,
                    help="ocr: skip PDFs with more pages than this (0 = no limit)")
     p.add_argument("--max-articles", type=int, default=0,
@@ -134,6 +136,9 @@ def select(srcs, names: list[str], cmd: str, max_gb: float, log: Log, sig_state)
             continue
         if s.reason:
             log.info(f"skip {s.label}: {s.reason}")
+            continue
+        if s.deferred and cmd in ("build", "update", "rebuild"):
+            log.info(f"skip {s.label}: deferred (defer_ocr in index.conf); {cmd} it with --no-defer")
             continue
         if max_gb and s.zim.stat().st_size > max_gb * (1 << 30):
             log.info(f"skip {s.label}: ZIM {s.zim.stat().st_size / (1 << 30):.1f} GiB > "
@@ -330,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _ocr_targets(a, srcs):
     want_all = not a.args or a.args == ["all"]
-    out = [s for s in srcs if (want_all or s.id in a.args) and not s.reason
+    out = [s for s in srcs if (want_all or s.id in a.args) and not s.reason and not s.deferred
            and (s.index_dir / "state.db").is_file()]
     return sorted(out, key=lambda s: s.id)
 
@@ -340,9 +345,12 @@ def ocr_plan(a, drives, settings) -> int:
     from . import ocr as ocrmod
     srcs = discover_sources(drives, allow_unverified=a.allow_unverified, settings=settings)
     plans = []
+    engines: dict = {}
     for s in _ocr_targets(a, srcs):
         try:
-            plans.append(ocrmod.plan(s, settings))
+            if s.drive not in engines:   # what a run would use now (drive Tesseract first)
+                engines[s.drive] = ocrmod.current_engine(settings, s.drive)
+            plans.append({**ocrmod.plan(s, settings, engine=engines[s.drive]), "engine": engines[s.drive]})
         except Exception as e:
             plans.append({"source": s.id, "drive": str(s.drive), "error": f"{type(e).__name__}: {e}"})
     if a.json:

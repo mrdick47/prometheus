@@ -84,6 +84,7 @@ class Source:
     zim: Path
     verified: bool = False
     reason: str = ""        # why not eligible
+    deferred: bool = False  # listed in defer_ocr but already has an index (see discover_sources)
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -143,8 +144,15 @@ def discover_sources(drives: list[Path], allow_unverified: bool = False,
             if not src.verified and not allow_unverified:
                 src.reason = "unverified (no matching run/verified marker)"
             elif any(src.id == x or src.id.startswith(x) for x in defer):
-                src.reason = ("deferred (defer_ocr in index.conf): mostly scanned PDFs; build it "
-                              "with --no-defer, then run index ocr")
+                # defer_ocr keeps `all` runs from starting a multi-day build or OCR pass. Once the
+                # index exists (built on purpose with --no-defer) it is an ordinary index for
+                # verify, query, status, clone and the RAG server; build/update/rebuild/ocr still
+                # need --no-defer (cli.select, cli._ocr_targets).
+                if (src.index_dir / "state.db").is_file():
+                    src.deferred = True
+                else:
+                    src.reason = ("deferred (defer_ocr in index.conf): mostly scanned PDFs; build it "
+                                  "with --no-defer, then run index ocr --no-defer")
             out.append(src)
     return out
 

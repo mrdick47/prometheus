@@ -21,6 +21,7 @@ param(
     [switch]$AllowSelfRetrievalMiss,
     [int]$StartAt = 1,
     [switch]$SelfTest,
+    [switch]$SeedTarget,
     [string]$Name = 'chain',
     [switch]$Help
 )
@@ -31,7 +32,11 @@ torch.ps1 chain start [options]      (runs this script detached at BelowNormal)
   -Build a,b        build these sources (step 1)
   -Rebuild a,b      rebuild from scratch (step 2)
   -Update a,b       update (step 3)              'all' works for any of these
-  -Ocr a,b          OCR pass for scanned PDFs (step 4); add -NoDefer for defer_ocr sources
+  -Ocr a,b          OCR pass for scanned PDFs (step 4)
+  -NoDefer          include defer_ocr sources (index.conf; Survivor Library) in steps 1-4:
+                    passes --no-defer to build, rebuild, update and ocr. Without it the chain
+                    refuses to start when one of those steps names a deferred source.
+                    Phase 2: -Build ...,survivorlibrary.com_en_all -Ocr survivorlibrary.com_en_all -NoDefer
   -AllowErrors src=N,src2=M
                     accept exactly N extraction errors for src in the meta check (step 5);
                     any other source with errors>0 stops the chain
@@ -45,6 +50,8 @@ torch.ps1 chain start [options]      (runs this script detached at BelowNormal)
                     accept a verify whose only problem is a self-retrieval sample miss
   -StartAt N        resume at step N (earlier steps are skipped; the plan gate always runs
                     before a clone)
+  -SeedTarget       after a clone that verifies (step 9): copy the pinned drive tools
+                    (apps\_offline) to the target and install them there (step 10, torch seed)
   -SelfTest         read-only dry run: jobs check, meta check, plan gate; no writes
   -Name nightly     chain directory name prefix
 
@@ -60,7 +67,8 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 $Log = Join-Path $Dir 'chain.log'
 $Status = Join-Path $Dir 'status.json'
-$Py = if ($env:PROMETHEUS_PYTHON) { $env:PROMETHEUS_PYTHON } else { Join-Path $Root 'run\venv-index\Scripts\python.exe' }
+. (Join-Path $ScriptDir 'lib\drive-tools.ps1')
+$Py = Get-PrometheusPython $Root     # apps\python first; venv-index / PATH only with a warning
 $env:PYTHONPATH = $ScriptDir
 Set-Location $ScriptDir
 
@@ -73,9 +81,32 @@ foreach ($a in (L $AllowErrors)) {
 }
 $Touched = @($Build + $Rebuild + $Update + $Ocr | Select-Object -Unique)
 
+function Get-DeferList {
+    # defer_ocr from config\index.conf (the indexer's default when the key is absent)
+    $f = Join-Path $Root 'config\index.conf'
+    $v = 'survivorlibrary.com_en_all'
+    if (Test-Path -LiteralPath $f) {
+        foreach ($line in Get-Content -LiteralPath $f) {
+            if ($line -match '^\s*defer_ocr\s*[=:]\s*(.*)$') { $v = $Matches[1] }
+        }
+    }
+    return ,@($v -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+$DeferArgs = @(); if ($NoDefer) { $DeferArgs = @('--no-defer') }
+if (-not $NoDefer -and -not $SelfTest) {
+    $defer = Get-DeferList
+    $hit = @(@($Build + $Rebuild + $Update + $Ocr) | Where-Object { $s = $_; $s -ne 'all' -and @($defer | Where-Object { $s -eq $_ -or $s.StartsWith($_) }).Count } | Select-Object -Unique)
+    if ($hit.Count) {
+        New-Item -ItemType Directory -Force $Dir | Out-Null
+        Add-Content -Path $Log -Value "[$((Get-Date).ToString('s'))] refused: $($hit -join ', ') is in defer_ocr (config\index.conf); add -NoDefer to build/OCR it on purpose"
+        Write-Host "refused: $($hit -join ', ') is in defer_ocr (config\index.conf); add -NoDefer to build/OCR it on purpose"
+        exit 2
+    }
+}
+
 $st = [ordered]@{ chain = (Split-Path -Leaf $Dir); launcher_pid = $PID; started = (Get-Date).ToString('s');
     state = 'running'; step = ''; source = ''; step_started = ''; exit_codes = [ordered]@{}; message = '';
-    start_at = $StartAt; selftest = [bool]$SelfTest; touched = $Touched; clone_to = $CloneTo;
+    start_at = $StartAt; selftest = [bool]$SelfTest; no_defer = [bool]$NoDefer; touched = $Touched; clone_to = $CloneTo;
     expect_copy = $ExpectCopy; allowed_errors = $Allowed; self_retrieval_only = @() }
 function Save-Status { $tmp = "$Status.tmp"; ($st | ConvertTo-Json -Depth 6) | Set-Content -Path $tmp -Encoding UTF8; Move-Item -Force $tmp $Status }
 function W($m) { $l = "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $m"; Add-Content -Path $Log -Value $l }
@@ -94,6 +125,12 @@ function Idx([string[]]$IdxArgs) {
     $script:rc = $LASTEXITCODE
     W "EXIT $script:rc"
     return ,$lines
+}
+function Tools([string[]]$TArgs) {
+    W ("RUN tools " + ($TArgs -join ' '))
+    & $Py -m prometheus_index.tools @TArgs 2>&1 | ForEach-Object { Add-Content -Path $Log -Value "    $_" }
+    $script:rc = $LASTEXITCODE
+    W "EXIT $script:rc"
 }
 function Json-Tail($lines) {
     # the JSON document printed after the log lines (json.dumps(indent=1) starts with a lone [ or {)
@@ -154,7 +191,7 @@ if (Test-Path $Status) {
     Move-Item -Force $Status (Join-Path $Dir ("status-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
 }
 W "chain start: launcher PID $PID, root $Root, StartAt $StartAt, SelfTest $([bool]$SelfTest)"
-W "touched: $($Touched -join ',')  clone-to: $CloneTo  expect-copy: $($ExpectCopy -join ',')  allow-errors: $(($Allowed.Keys | ForEach-Object { "$_=$($Allowed[$_])" }) -join ',')"
+W "touched: $($Touched -join ',')  no-defer: $([bool]$NoDefer)  clone-to: $CloneTo  expect-copy: $($ExpectCopy -join ',')  allow-errors: $(($Allowed.Keys | ForEach-Object { "$_=$($Allowed[$_])" }) -join ',')"
 Save-Status
 
 # 0. nothing else may be running
@@ -162,13 +199,18 @@ Step 0 'jobs' '-'
 $j = Idx @('jobs')
 $running = @($j | Where-Object { $_ -match '@' -and $_ -notmatch '\s(done|cancelled|interrupted)\s' })
 if ($running.Count) { Stop-Chain "index jobs shows running jobs: $($running -join ' | ')" }
+if ($SeedTarget -and $CloneTo -and -not $SelfTest -and $StartAt -le 10) {
+    # preflight for step 10: a missing tools store stops the chain now, not after a long clone
+    $null = Tools @('carry', '--to', $CloneTo, '--check')
+    $st.exit_codes['0-tools-check'] = $script:rc; Save-Status
+    if ($script:rc -ne 0) { Stop-Chain "-SeedTarget: no complete drive-tools store to carry to $CloneTo (torch tools fetch first, or drop -SeedTarget)" }
+}
 
 if (-not $SelfTest) {
-    Run-Index 1 'build' 'build' $Build
-    Run-Index 2 'rebuild' 'rebuild' $Rebuild
-    Run-Index 3 'update' 'update' $Update
-    $ocrExtra = @(); if ($NoDefer) { $ocrExtra = @('--no-defer') }
-    Run-Index 4 'ocr' 'ocr' $Ocr $ocrExtra
+    Run-Index 1 'build' 'build' $Build $DeferArgs
+    Run-Index 2 'rebuild' 'rebuild' $Rebuild $DeferArgs
+    Run-Index 3 'update' 'update' $Update $DeferArgs
+    Run-Index 4 'ocr' 'ocr' $Ocr $DeferArgs
 }
 
 $TouchedIds = Expand-All $Touched
@@ -217,6 +259,14 @@ if ($CloneTo) {
         if (-not (Verify @('all', '--drive', $CloneTo) '9-verify-target')) {
             $st.state = 'finished-with-failures'; $st.message = "target verify failures on $CloneTo (see chain.log)"
             W "CHAIN FINISHED WITH FAILURES: $($st.message)"; $st.step = 'done'; Save-Status; exit 0
+        }
+        if ($SeedTarget -and -not $SelfTest) {
+            # 10. the same pinned tools on the target: copy apps\_offline (hash-checked), seed offline
+            Step 10 'seed-target' $CloneTo
+            $null = Tools @('carry', '--to', $CloneTo)
+            if ($script:rc -eq 0) { $null = Tools @('seed', '--drive', $CloneTo) }
+            $st.exit_codes['10-seed-target'] = $script:rc; Save-Status
+            if ($script:rc -ne 0) { Stop-Chain "seeding the tools on $CloneTo failed (exit $script:rc)" }
         }
     }
 }

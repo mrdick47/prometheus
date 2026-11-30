@@ -6,8 +6,12 @@ page with pypdfium2 (no poppler), reads it with Tesseract (pytesseract), and re-
 only those articles, in place:
 
 * The source signature / extractor ID do not change, so no index goes model-mismatch and
-  nothing is rebuilt. The OCR engine has its own ID (OCR_ENGINE), stored per article in the
-  ``ocr_text`` table of state.db and in meta ``ocr_engine``.
+  nothing is rebuilt. The OCR engine has its own ID (engine_id), stored per article in the
+  ``ocr_text`` table of state.db and in meta ``ocr_engine``. A real run adds the Tesseract
+  fingerprint (version + language-data sha256), so an article goes stale - and is OCR'd again -
+  only when the engine really changes (``torch tools update --plan`` counts them first).
+* Tesseract comes from the drive (apps/tesseract, installed by ``torch seed``) unless
+  tesseract_cmd / $PROMETHEUS_TESSERACT name one; PATH and Program Files are a loud fallback.
 * Query, verify and clone read OCR'd text from ``ocr_text`` (the PDF itself has none), so
   stored offsets keep pointing at the text that was embedded.
 * Resumable: every finished page is written to ``run/ocr-work/<source>/<hash>/``; every
@@ -22,9 +26,13 @@ only those articles, in place:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,21 +44,16 @@ from .engine import (Cancelled, Interrupted, Log, Stopper, control_path, embed_c
                      pack_pending, zim_layout)
 from .fsutil import atomic_write_bytes, atomic_write_json, rmtree_retry
 from .lockfile import LockBusy, SourceLock, hostname
+from .ocrid import (DEFAULT_DPI, DEFAULT_LANG, OCR_VERSION, engine_id, engine_matches,  # noqa: F401
+                    fingerprint, parse_tesseract_version)
 from .store import IndexStore
 
-OCR_VERSION = "v1"
-DEFAULT_DPI = 300
-DEFAULT_LANG = "eng"
 WINDOWS_TESSERACT = (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
                      r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe")
 
 
 class OcrUnavailable(RuntimeError):
     """pytesseract / pypdfium2 / the tesseract binary is missing."""
-
-
-def engine_id(dpi: int = DEFAULT_DPI, lang: str = DEFAULT_LANG) -> str:
-    return f"ocr-tesseract-{OCR_VERSION}-pdfium-r{int(dpi)}-{lang}"
 
 
 OCR_ENGINE = engine_id()
@@ -61,20 +64,101 @@ def is_pdf(mimetype: str) -> bool:
 
 
 # -- engine (real) -------------------------------------------------------------
-def find_tesseract(settings: dict | None = None, root: Path | None = None) -> str | None:
-    """tesseract binary: setting tesseract_cmd, $PROMETHEUS_TESSERACT, PATH, the standard
-    Windows install dirs, then a portable copy under apps/<os>/Tesseract-OCR on the drive."""
-    cands = [(settings or {}).get("tesseract_cmd") or "", os.environ.get("PROMETHEUS_TESSERACT", "")]
-    which = shutil.which("tesseract")
-    cands.append(which or "")
-    if os.name == "nt":
-        cands += list(WINDOWS_TESSERACT)
-        if root:
-            cands.append(str(root / "apps" / "windows-x86_64" / "Tesseract-OCR" / "tesseract.exe"))
-    for c in cands:
-        if c and Path(c).is_file():
-            return c
+def drive_tesseract(root: Path | None) -> Path | None:
+    """The drive's own Tesseract (apps/tesseract, installed by torch seed), if present."""
+    if not root:
+        return None
+    d = Path(root) / "apps" / "tesseract"
+    for name in (("tesseract.exe",) if os.name == "nt" else ("tesseract", "tesseract.exe")):
+        if (d / name).is_file():
+            return d / name
     return None
+
+
+def locate_tesseract(settings: dict | None = None, root: Path | None = None) -> tuple[str | None, str]:
+    """(binary, where from). Order: tesseract_cmd (index.conf) or $PROMETHEUS_TESSERACT when set
+    on purpose; the drive's apps/tesseract; then PATH and the standard Windows install dirs,
+    which are off the drive and only a fallback (the caller warns)."""
+    for c, how in (((settings or {}).get("tesseract_cmd") or "", "tesseract_cmd"),
+                   (os.environ.get("PROMETHEUS_TESSERACT", ""), "PROMETHEUS_TESSERACT")):
+        if c and Path(c).is_file():
+            return c, how
+    d = drive_tesseract(root)
+    if d:
+        return str(d), "drive"
+    which = shutil.which("tesseract")
+    if which:
+        return which, "PATH"
+    if os.name == "nt":
+        for c in WINDOWS_TESSERACT:
+            if Path(c).is_file():
+                return c, "Program Files"
+    return None, ""
+
+
+def find_tesseract(settings: dict | None = None, root: Path | None = None) -> str | None:
+    return locate_tesseract(settings, root)[0]
+
+
+def probe_tesseract(cmd: str, lang: str = DEFAULT_LANG) -> dict:
+    """version, tessdata dir and language-data hashes of a tesseract binary (runs it twice)."""
+    kw = {"capture_output": True, "text": True, "timeout": 60}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000    # CREATE_NO_WINDOW
+    v = subprocess.run([cmd, "--version"], **kw)
+    version = parse_tesseract_version((v.stdout or "") + (v.stderr or ""))
+    if not version:
+        raise OcrUnavailable(f"tesseract at {cmd} does not run: {(v.stderr or v.stdout or '').strip()[:200]}")
+    ll = subprocess.run([cmd, "--list-langs"], **kw)
+    out = (ll.stdout or "") + (ll.stderr or "")
+    md = re.search(r'languages in "([^"]+)"', out)
+    langs = [x.strip() for x in out.splitlines()[1:] if x.strip()]
+    tessdata = Path(md.group(1)) if md else None
+    shas = {}
+    for l in lang.split("+"):
+        f = tessdata / f"{l}.traineddata" if tessdata else None
+        if f and f.is_file():
+            h = hashlib.sha256()
+            with open(f, "rb") as fh:
+                for b in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(b)
+            shas[l] = h.hexdigest()
+    return {"version": version, "tessdata": str(tessdata) if tessdata else None, "langs": langs,
+            "traineddata": shas}
+
+
+_WARNED: set = set()
+
+
+def warn_not_drive(how: str, cmd: str) -> None:
+    """One WARNING line (stderr) per process and binary when OCR would use a Tesseract that is not
+    the drive's and was not named on purpose (PATH or Program Files; tesseract_cmd is explicit):
+    its engine ID differs from a seeded drive's."""
+    if how not in ("PATH", "Program Files") or (how, cmd) in _WARNED:
+        return
+    _WARNED.add((how, cmd))
+    print(f"WARNING: OCR uses tesseract from {how} ({cmd}), not the drive: run `torch seed` to "
+          f"install the drive's pinned Tesseract (apps/tesseract)", file=sys.stderr, flush=True)
+
+
+def current_engine(settings: dict | None, root: Path | None) -> str:
+    """Engine ID an OCR run would use now; the base ID (no fingerprint) when it cannot tell."""
+    dpi = int((settings or {}).get("ocr_dpi", DEFAULT_DPI) or DEFAULT_DPI)
+    lang = (settings or {}).get("ocr_lang") or DEFAULT_LANG
+    cmd, how = locate_tesseract(settings, root)
+    if not cmd:
+        return engine_id(dpi, lang)
+    if how == "drive":
+        os.environ.setdefault("TESSDATA_PREFIX", str(Path(cmd).parent / "tessdata"))
+    else:
+        warn_not_drive(how, cmd)
+    try:
+        p = probe_tesseract(cmd, lang)
+        if all(l in p["traineddata"] for l in lang.split("+")):
+            return engine_id(dpi, lang, fingerprint(p["version"], p["traineddata"], lang))
+    except (OSError, subprocess.SubprocessError, OcrUnavailable):
+        pass
+    return engine_id(dpi, lang)
 
 
 def real_engine(settings: dict | None = None, root: Path | None = None):
@@ -85,20 +169,27 @@ def real_engine(settings: dict | None = None, root: Path | None = None):
     except ImportError as e:
         raise OcrUnavailable(f"{e.name} is not installed (pip install -r "
                              f"scripts/prometheus_index/requirements-ocr.txt)") from e
-    cmd = find_tesseract(settings, root)
+    cmd, how = locate_tesseract(settings, root)
     if not cmd:
-        raise OcrUnavailable("tesseract binary not found (install Tesseract-OCR, or set "
-                             "tesseract_cmd in config/index.conf)")
+        raise OcrUnavailable("tesseract binary not found (expected the drive's apps/tesseract: run "
+                             "`torch seed`; or set tesseract_cmd in config/index.conf)")
+    if how == "drive":
+        # the drive's language data, whatever a system install or the user environment says
+        os.environ["TESSDATA_PREFIX"] = str(Path(cmd).parent / "tessdata")
+    else:
+        warn_not_drive(how, cmd)
     pytesseract.pytesseract.tesseract_cmd = cmd
     lang = (settings or {}).get("ocr_lang") or DEFAULT_LANG
     try:
-        version = str(pytesseract.get_tesseract_version())
-        langs = pytesseract.get_languages(config="")
-    except Exception as e:
+        probe = probe_tesseract(cmd, lang)
+    except (OSError, subprocess.SubprocessError) as e:
         raise OcrUnavailable(f"tesseract at {cmd} does not run: {e}") from e
+    version, langs = probe["version"], probe["langs"]
     for l in lang.split("+"):
-        if l not in langs:
-            raise OcrUnavailable(f"tesseract language data '{l}' missing ({l}.traineddata)")
+        if l not in langs or l not in probe["traineddata"]:
+            raise OcrUnavailable(f"tesseract language data '{l}' missing ({l}.traineddata in "
+                                 f"{probe['tessdata']})")
+    fp = fingerprint(version, probe["traineddata"], lang)
     # One Tesseract thread per page; pages run in parallel instead (better on many cores).
     os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
@@ -128,7 +219,8 @@ def real_engine(settings: dict | None = None, root: Path | None = None):
     def recognize(img) -> str:
         return pytesseract.image_to_string(img, lang=lang)
 
-    return render, recognize, {"tesseract": cmd, "tesseract_version": version,
+    return render, recognize, {"tesseract": cmd, "tesseract_from": how, "tesseract_version": version,
+                               "tessdata": probe["tessdata"], "fingerprint": fp,
                                "pypdfium2": getattr(pdfium, "V_PYPDFIUM2", "?"), "lang": lang}
 
 
@@ -157,15 +249,16 @@ def work_dir(src: Source, h: str) -> Path:
     return src.drive / "run" / "ocr-work" / src.id / h
 
 
-def read_cache(src: Source, h: str, engine: str) -> tuple[str, int] | None:
+def read_cache(src: Source, h: str, engine: str) -> tuple[str, int, str] | None:
+    """(text, pages, engine the text was made with) of a cached OCR result, or None."""
     p = cache_path(src, h)
     try:
         d = json.loads(gzip.decompress(p.read_bytes()).decode("utf-8"))
     except (OSError, ValueError):
         return None
-    if d.get("engine") != engine or d.get("hash") != h:
+    if not engine_matches(d.get("engine"), engine) or d.get("hash") != h:
         return None
-    return d["text"], int(d.get("pages", 0))
+    return d["text"], int(d.get("pages", 0)), d["engine"]
 
 
 def write_cache(src: Source, h: str, engine: str, text: str, pages: int, path: str) -> None:
@@ -187,12 +280,23 @@ def indexed_text(st: IndexStore, arc, layout, path: str, mimetype: str,
 
 
 # -- candidates ----------------------------------------------------------------
-def candidates(st: IndexStore, arc, min_bytes: int) -> list[dict]:
-    """PDF articles with (almost) no text that are not OCR'd for their current content."""
-    done = st.ocr_done()
+def candidates(st: IndexStore, arc, min_bytes: int, engine: str | None = None) -> list[dict]:
+    """PDF articles with (almost) no text that are not OCR'd for their current content (and,
+    given ``engine``, not by that engine: a changed Tesseract makes them stale)."""
+    done = st.ocr_done_engines()
+    rows = list(st.low_text_articles(min_bytes))
+    if engine is not None:
+        # OCR'd by another engine: its (OCR) text is long, so low_text_articles does not list it
+        low = {r[1] for r in rows}
+        for path, (oh, oe) in sorted(done.items()):
+            if path not in low and not engine_matches(oe, engine):
+                a = st.db.execute("SELECT id, hash, nrows FROM articles WHERE path=?", (path,)).fetchone()
+                if a and a[1] == oh:
+                    rows.append((int(a[0]), path, a[1], int(a[2] or 0)))
     out = []
-    for aid, path, h, n in st.low_text_articles(min_bytes):
-        if done.get(path) == h:
+    for aid, path, h, n in rows:
+        d = done.get(path)
+        if d and d[0] == h and (engine is None or engine_matches(d[1], engine)):
             continue
         try:
             it = arc.get_entry_by_path(path).get_item()
@@ -215,7 +319,7 @@ class OcrRun:
         self.render, self.recognize, self.info = render, recognize, info or {}
         self.dpi = int(settings.get("ocr_dpi", DEFAULT_DPI) or DEFAULT_DPI)
         self.lang = settings.get("ocr_lang") or DEFAULT_LANG
-        self.engine = engine_id(self.dpi, self.lang)
+        self.engine = engine_id(self.dpi, self.lang, (info or {}).get("fingerprint", ""))
         w = int(settings.get("ocr_workers", 0) or 0)
         self.workers = w if w > 0 else max(1, (os.cpu_count() or 2) // 2)
         self.min_pdf = int(settings.get("min_text_bytes_for_pdf", 200))
@@ -311,7 +415,7 @@ class OcrRun:
             arc = Archive(str(src.zim))
             if st.get("zim_uuid") != str(arc.uuid):
                 return {"status": "stale", "detail": "source ZIM changed; run index update first"}
-            todo = candidates(st, arc, self.min_pdf)
+            todo = candidates(st, arc, self.min_pdf, self.engine)
             if self.max_articles:
                 todo = todo[:self.max_articles]
             total = len(todo)
@@ -353,7 +457,7 @@ class OcrRun:
                          f"{len(tb)} B, {len(chunks)} chunks" + (" (cache)" if cached else ""))
                 self._job("running", entry=i + 1, total=total, counters=dict(counters),
                           eta_sec=(total - i - 1) * el / (i + 1))
-            left = len(candidates(st, arc, self.min_pdf))
+            left = len(candidates(st, arc, self.min_pdf, self.engine))
             st.set_many({"ocr_engine": self.engine, "ocr_articles": len(st.ocr_done()),
                          "ocr_pending": left, "ocr_completed": time.time()})
             stats = st.stats()
@@ -446,17 +550,18 @@ class OcrRun:
         return text, n, False
 
 
-def plan(src: Source, settings: dict, count_pages: bool = True) -> dict:
-    """Read-only: OCR candidates of one source with page counts."""
+def plan(src: Source, settings: dict, count_pages: bool = True, engine: str | None = None) -> dict:
+    """Read-only: OCR candidates of one source with page counts (``engine``: the engine a run
+    would use, so articles OCR'd by another Tesseract count as waiting; see current_engine)."""
     from libzim.reader import Archive
 
     st = IndexStore(src.index_dir, readonly=True)
     try:
         arc = Archive(str(src.zim))
-        cs = candidates(st, arc, int(settings.get("min_text_bytes_for_pdf", 200)))
+        cs = candidates(st, arc, int(settings.get("min_text_bytes_for_pdf", 200)), engine)
         pages = 0
         for c in cs:
-            c["cached"] = read_cache(src, c["hash"], engine_id(
+            c["cached"] = read_cache(src, c["hash"], engine or engine_id(
                 int(settings.get("ocr_dpi", DEFAULT_DPI) or DEFAULT_DPI),
                 settings.get("ocr_lang") or DEFAULT_LANG)) is not None
             if count_pages:

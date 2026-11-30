@@ -2,6 +2,7 @@
 (pwsh) on a throwaway J:/I: pair with a hash embedder. Skipped when pwsh is not installed.
 Windows-only parts (detached Win32_Process launch, kiwix-serve.exe) are not exercised here."""
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -92,6 +93,32 @@ def test_meta_allow_list_and_selftest_write_nothing(drives):
     assert not (drives.i.root / "index").exists() or not any((drives.i.root / "index").iterdir())
 
 
+def test_chain_no_defer_builds_and_clones_a_deferred_source(drives):
+    """Phase 2: Survivor Library is in defer_ocr. Without -NoDefer a chain that names it refuses to
+    start; with -NoDefer every index step gets --no-defer, and once built the source is verified,
+    planned and cloned like any other (no --no-defer needed there)."""
+    s = drives.j.zim(name="charlie_en_2026-01.zim", pages={f"A/charlie{k}": page_html(f"charlie{k}") for k in range(4)})
+    shutil.copy2(s.zim, drives.i.root / "library" / s.zim.name)
+    shutil.copy2(drives.j.root / "run/verified" / f"{s.zim.name}.verified.json", drives.i.root / "run/verified")
+    conf = drives.j.root / "config/index.conf"
+    conf.write_text(conf.read_text() + "defer_ocr = charlie_en\n")
+    r, st, log = drives.chain("nd1", "-Build", "charlie_en", "-Ocr", "charlie_en", "-CloneTo", drives.i.root)
+    assert r.returncode == 2 and st is None and "refused: charlie_en is in defer_ocr" in r.stdout + log
+    assert not (s.index_dir / "state.db").exists()
+    r, st, log = drives.chain("nd2", "-Build", "charlie_en", "-NoDefer", "-CloneTo", drives.i.root,
+                              "-ExpectCopy", "*")
+    assert r.returncode == 0, r.stdout + r.stderr + log
+    assert st["state"] == "finished-ok" and st["no_defer"] is True
+    assert "RUN index build charlie_en --no-defer --priority low" in log
+    assert "VERIFY charlie_en@" in log and "PLAN OK: 3 copies" in log and on_i(drives, "charlie_en")
+    # a plain `index status` / `torch clone` (no --no-defer) now sees the built deferred source
+    r = drives.ps("torch.ps1", "status")
+    assert "charlie_en" in r.stdout and "defer_ocr: update/rebuild/ocr need --no-defer" in r.stdout
+    # the OCR step gets the flag too (checked on the script: a real OCR run needs Tesseract)
+    src = (REPO / "scripts" / "torch-chain.ps1").read_text()
+    assert "Run-Index 4 'ocr' 'ocr' $Ocr $DeferArgs" in src and "Run-Index 1 'build' 'build' $Build $DeferArgs" in src
+
+
 def test_stop_file_and_refuse_second_start(drives):
     d = drives.j.root / "run" / "chains" / "stopme"
     d.mkdir(parents=True)
@@ -107,9 +134,9 @@ def test_stop_file_and_refuse_second_start(drives):
 def test_torch_passthrough_and_clone_with_confirmation(drives):
     r = drives.ps("torch.ps1", "status")
     assert r.returncode == 0 and "alpha_en" in r.stdout
-    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "alpha_en", stdin="n\n")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-NoTools", "alpha_en", stdin="n\n")
     assert r.returncode == 0 and "cancelled; nothing copied" in r.stdout and not on_i(drives, "alpha_en")
-    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "-NoTools", "alpha_en")
     assert r.returncode == 0, r.stdout + r.stderr
     assert on_i(drives, "alpha_en") and not on_i(drives, "bravo_en")
     assert "deep verify of" in r.stdout
@@ -337,6 +364,27 @@ def test_kiwix_and_ai_start_use_the_detached_launcher():
     assert "-lt 6 -or $IsWindows) { return Start-DetachedWin32" in body[:600]
 
 
+def listening_addrs(port: int) -> set:
+    """Local addresses with a LISTEN socket on port (Linux /proc; empty elsewhere)."""
+    import ipaddress
+    out = set()
+    for f, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            lines = Path(f).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for ln in lines:
+            parts = ln.split()
+            addr, p = parts[1].split(":")
+            if parts[3] != "0A" or int(p, 16) != port:
+                continue
+            raw = bytes.fromhex(addr)
+            # /proc stores each 32-bit word little-endian
+            raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+            out.add(str(ipaddress.ip_address(raw)))
+    return out
+
+
 def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
     """A captured/piped `torch ai start` must return while the server keeps running."""
     import time
@@ -357,10 +405,115 @@ def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
         assert f"RAG PID {pid} " in out
         os.kill(pid, 0)                                        # still running after we returned
         assert json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10).read())["ok"]
+        if sys.platform.startswith("linux"):                   # 8082 stays on localhost
+            assert listening_addrs(port) == {"127.0.0.1"}
         logs = drives.j.root / "run" / "logs"
+        assert f"RAG listening on http://127.0.0.1:{port}/" in (logs / "rag.log").read_text()
         assert (logs / "rag.log").is_file() and (logs / "rag-console.log").is_file() and (logs / "rag-console.log.err").is_file()
         if sys.platform != "win32":
             assert os.getpriority(os.PRIO_PROCESS, pid) > 0       # BelowNormal = niced (or inherited nice)
     finally:
         p.kill() if p.poll() is None else None
         drives.ps("torch.ps1", "ai", "stop", "-Drive", drives.j.root)
+
+
+def test_torch_seed_tools_and_clone_carries_the_tools(drives, monkeypatch, tmp_path):
+    """torch seed / torch tools on a synthetic manifest; torch clone copies apps\\_offline to the
+    target and seeds it there (offline); torch tools update asks y/N before changing anything."""
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    man = k.write(tmp_path / "manifest.json")
+    monkeypatch.setenv("PROMETHEUS_TOOLS_MANIFEST", str(man))
+    j, i = drives.j.root, drives.i.root
+    r = drives.ps("torch.ps1", "clone", "-To", i, "-Yes", "alpha_en")
+    assert r.returncode == 1 and "refused before planning" in r.stdout   # J has no tools store: preflight refuses
+    assert not on_i(drives, "alpha_en")
+    r = drives.ps("torch.ps1", "tools", "fetch")
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = drives.ps("torch.ps1", "seed")
+    assert r.returncode == 0 and "before/after" in r.stdout, r.stdout + r.stderr
+    r = drives.ps("torch.ps1", "tools", "status", "-Verify")
+    assert r.returncode == 0 and re.search(r"tesseract\s+ok", r.stdout), r.stdout
+    r = drives.ps("torch.ps1", "clone", "-To", i, "-Yes", "alpha_en")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (i / "apps/_offline/manifest.json").is_file() and (i / "apps/tesseract/tesseract.exe").is_file()
+    assert "carry:" in r.stdout
+    r = drives.ps("torch.ps1", "tools", "status", "-Drive", i)
+    assert r.returncode == 0, r.stdout
+    k.man["tools"]["kiwix-tools"]["version"] = "3.8.2"
+    k.write(man)
+    r = drives.ps("torch.ps1", "tools", "update", "-Plan")
+    assert r.returncode == 0 and "kiwix-tools" in r.stdout and "no OCR'd article goes stale" in r.stdout
+    r = drives.ps("torch.ps1", "tools", "update", stdin="n\n")
+    assert "cancelled; nothing changed" in r.stdout
+    assert json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
+    r = drives.ps("torch.ps1", "tools", "update", stdin="y\n")
+    assert r.returncode == 0 and "before/after" in r.stdout, r.stdout + r.stderr
+    assert json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.2"
+    r = drives.ps("torch.ps1", "tools", "rollback", "kiwix-tools")
+    assert r.returncode == 0 and json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
+    assert drives.ps("torch.ps1", "tools", "bogus").returncode == 2
+
+
+def test_clone_refuses_in_preflight_without_a_tools_store(drives):
+    """CoS review: with no apps\\_offline store, `torch clone` (without -NoTools) refuses before
+    the plan, any copy or any verify; the chain's -SeedTarget refuses at step 0 the same way."""
+    before = sorted(str(p) for p in drives.i.root.rglob("*"))
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "refused before planning" in r.stdout and "-NoTools" in r.stdout
+    assert "no complete tools store" in r.stdout + r.stderr
+    assert "copy" not in r.stdout.split("refused before planning")[0].lower().replace("carry --check", "")
+    assert "deep verify" not in r.stdout and "RUN" not in r.stdout
+    assert sorted(str(p) for p in drives.i.root.rglob("*")) == before        # nothing written on I:
+    assert not list((drives.j.root / "run" / "logs" / "index").glob("*-clone.log")) if (drives.j.root / "run" / "logs" / "index").is_dir() else True
+    r, st, log = drives.chain("seedpre", "-Update", "alpha_en", "-CloneTo", drives.i.root, "-ExpectCopy", "alpha_en",
+                              "-SeedTarget")
+    assert r.returncode == 1 and st["step"] == "0-jobs" and "-SeedTarget: no complete drive-tools store" in st["message"]
+    assert "RUN index update" not in log and "3-update" not in st["exit_codes"]
+    assert sorted(str(p) for p in drives.i.root.rglob("*")) == before
+
+
+def test_python_and_tool_resolution_is_drive_first():
+    lib = (REPO / "scripts/lib/drive-tools.ps1").read_text(encoding="utf-8")
+    body = lib[lib.index("if ($env:PROMETHEUS_PYTHON)"):]
+    order = [body.index(x) for x in ("$env:PROMETHEUS_PYTHON", "apps\\python\\python.exe", "run\\venv-index", "Get-Command $n")]
+    assert order == sorted(order)
+    assert lib.count("Write-Warning") >= 3                                 # never a silent fallback
+    for f in ("torch.ps1", "index.ps1", "torch-chain.ps1"):
+        src = (REPO / "scripts" / f).read_text(encoding="utf-8")
+        assert "lib\\drive-tools.ps1" in src and "Get-PrometheusPython" in src, f
+        assert "venv-index\\Scripts\\python.exe" not in src, f        # only through the shared helper
+    torch = (REPO / "scripts/torch.ps1").read_text(encoding="utf-8")
+    assert torch.index("apps\\kiwix-tools") < torch.index("apps\\windows-x86_64")
+
+
+def test_chain_seed_target_carries_and_seeds_the_tools(drives, monkeypatch, tmp_path):
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    monkeypatch.setenv("PROMETHEUS_TOOLS_MANIFEST", str(k.write(tmp_path / "manifest.json")))
+    k.stock(drives.j.root)
+    r, st, log = drives.chain("seed", "-Update", "alpha_en", "-CloneTo", drives.i.root, "-ExpectCopy", "*",
+                              "-NoVerify", "-SeedTarget")
+    assert r.returncode == 0 and st["state"] == "finished-ok", r.stdout + r.stderr + log
+    assert st["exit_codes"]["10-seed-target"] == 0 and "RUN tools carry" in log and "RUN tools seed" in log
+    assert (drives.i.root / "apps/python/python.exe").is_file()
+
+
+def test_tools_runner_is_unpacked_from_the_pinned_zip_only(tmp_path):
+    """Windows runs `torch tools` with apps\\_runner, a bare copy of the pinned embeddable Python
+    (so apps\\python can be swapped). The unpack step is OS-neutral; check it here."""
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    a = [x for x in k.man["tools"]["python"]["artifacts"] if x["file"] == "python-embed.zip"][0]
+    zip_, runner = k.store / "python-embed.zip", tmp_path / "apps" / "_runner"
+    lib = REPO / "scripts/lib/drive-tools.ps1"
+    ps = lambda sha: subprocess.run([PWSH, "-NoProfile", "-Command",                            # noqa: E731
+                                     f". '{lib}'; Install-ToolsRunner '{zip_}' '{sha}' '{runner}'"],
+                                    capture_output=True, text=True, timeout=120)
+    r = ps("0" * 64)
+    assert r.returncode != 0 and "is not the pinned" in (r.stdout + r.stderr) and not runner.exists()
+    r = ps(a["sha256"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (runner / "python310._pth").read_bytes() == b"python310.zip\r\n.\r\n..\\..\\scripts\r\n"
+    assert (runner / ".runner-sha256").read_text() == a["sha256"] and (runner / "python.exe").is_file()

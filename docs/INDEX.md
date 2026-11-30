@@ -261,8 +261,12 @@ scripts/index pause|resume|cancel armypubs_en_all
     logical CPUs), one thread each.
   * The page texts are joined, normalised and chunked like any other text and embedded.
   * Only the OCR'd articles get new rows; nothing else is touched.
-* **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng`. It is stored per
-  article and in meta `ocr_engine`, `ocr_articles`, `ocr_pending` and `ocr_completed`. The
+* **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng-t<version>-d<hash>`:
+  the base, then the Tesseract version and 12 hex of the sha256 of the language data (the
+  fingerprint). It is stored per article and in meta `ocr_engine`, `ocr_articles`, `ocr_pending`
+  and `ocr_completed`. An article OCR'd by another engine ID is stale: `ocr --plan` lists it and
+  `ocr` redoes it in place (`torch tools update --plan` counts them before a Tesseract update). A
+  rebuild re-uses the cache whatever the fingerprint and keeps the ID that made the text. The
   source signature and `extractor` stay the same, so OCR never makes an index model-mismatch
   or forces a rebuild.
 * **Where the text lives:** the PDF has no text to re-extract, so the OCR text goes in an
@@ -289,7 +293,10 @@ scripts/index pause|resume|cancel armypubs_en_all
   above the 200 B threshold, so they are not OCR'd.
 * **Survivor Library:** it stays in `defer_ocr`, so `build all` skips its 205 GiB. Build it on
   purpose with `scripts/index build survivorlibrary.com_en_all --no-defer`, then run
-  `scripts/index ocr survivorlibrary.com_en_all --no-defer`.
+  `scripts/index ocr survivorlibrary.com_en_all --no-defer` (or one chain:
+  `torch chain start -Build survivorlibrary.com_en_all -Ocr survivorlibrary.com_en_all -NoDefer ...`).
+  Once its index exists, `defer_ocr` only gates build, update, rebuild and ocr: verify, status,
+  query, the RAG server and clone use it like any other index.
 
 `status` still shows the build's `needs_ocr_pdfs` count. That count is per run: an update
 reports only the PDFs it re-read. `ocr --plan` scans the index itself and is the accurate
@@ -297,23 +304,28 @@ list.
 
 ### Install (Windows, e.g. POSEIDON)
 
-1. Tesseract 5.4.0 (UB Mannheim build, the upstream-recommended Windows binary):
-   `tesseract-ocr-w64-setup-5.4.0.20240606.exe` from
-   <https://github.com/UB-Mannheim/tesseract/releases/tag/v5.4.0.20240606>
-   (sha256 `c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9`).
-   * Install to the default `C:\Program Files\Tesseract-OCR`.
-   * English (`eng.traineddata`) and `osd` are included by default.
-   * Silent install: `tesseract-ocr-w64-setup-5.4.0.20240606.exe /S`.
-   * The indexer finds it there without PATH changes. Otherwise set `tesseract_cmd=` in
-     `config/index.conf` or `PROMETHEUS_TESSERACT`.
-2. Python packages, pinned, into the indexer venv:
-   `run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`
-   (pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0, and pytesseract's dependency
-   packaging 26.4, each pinned with the sha256 of every file PyPI publishes for it).
-3. Check: `scripts\index.ps1 ocr --plan` lists candidates. A missing binary or language file
-   makes `index ocr` exit 2 with the exact thing to install.
+**Use `torch seed`.** It installs the pinned Tesseract 5.4.0.20240606 (UB Mannheim build, with
+`eng.traineddata`) portable into `<drive>\apps\tesseract`, and pytesseract, pypdfium2 and Pillow
+into the drive's own Python (`<drive>\apps\python`), all offline from `<drive>\apps\_offline` and
+hash-checked (README "Setup / seeding a drive"; `torch tools fetch` fills that store once, with
+internet). The installer is unpacked with the drive's 7-Zip and never run; nothing goes into
+Program Files, PATH or the registry, and the indexer uses the drive's copy first. Check with
+`torch tools status -Verify` and `torch ocr --plan` (it prints the engine ID it would use).
 
-On Linux: `apt install tesseract-ocr tesseract-ocr-eng`, plus the same pip file.
+**Fallback only (the indexer warns whenever it falls back to a system Tesseract).** If a drive
+cannot be seeded, a Tesseract from PATH or `C:\Program Files\Tesseract-OCR` still works, with a
+`WARNING: OCR uses tesseract from ...` line on `ocr` and `ocr --plan`; `tesseract_cmd=` in
+`config/index.conf` or `PROMETHEUS_TESSERACT` names one on purpose (no warning). A system-wide install
+needs an administrator: the same installer (`tesseract-ocr-w64-setup-5.4.0.20240606.exe`, sha256
+`c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9`) run with `/S` installs to
+Program Files. Prefer `torch seed`; a different build stamps a different engine ID, so its OCR'd
+articles go stale when the drive's own Tesseract is seeded later. For a host still running from
+`run\venv-index`, the Python packages are
+`run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`.
+A missing binary or language file makes `index ocr` exit 2 with the exact thing to install.
+
+On Linux (development): `apt install tesseract-ocr tesseract-ocr-eng`, plus the same pip file
+(again with the PATH warning).
 
 ## Not done yet
 

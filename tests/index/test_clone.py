@@ -181,10 +181,34 @@ def test_preset_glob_and_positional_filter(pair):
     assert [i.id for i in pair.plan(only=["alpha_en"]).items] == ["alpha_en"]
 
 
-def test_unverified_and_deferred_sources_never_cloned(pair):
-    pair.source("alpha", "alpha")
+def test_unverified_and_unbuilt_deferred_sources_never_cloned(pair):
+    pair.source("alpha", "alpha", build=False)
     pair.j.settings["defer_ocr"] = "alpha_en"
     assert pair.plan().items == []
+
+
+def test_deferred_source_built_on_purpose_is_an_ordinary_index(pair):
+    """Phase 2 (Survivor Library): defer_ocr keeps `all` runs from starting it, but once it was
+    built with --no-defer, verify / query / status / clone / RAG use it like any other index;
+    build, update, rebuild and ocr still need --no-defer."""
+    from types import SimpleNamespace
+    from prometheus_index.config import discover_sources
+    s = pair.source("alpha", "alpha")                      # built (as `build --no-defer` would)
+    pair.j.settings["defer_ocr"] = "alpha_en"
+    [src] = discover_sources([pair.j.root], settings=pair.j.settings)
+    assert src.deferred and not src.reason
+    assert [(i.id, i.action) for i in pair.plan().items] == [("alpha_en", "copy")]
+    for cmd in ("build", "update", "rebuild"):
+        log = MemLog()
+        assert cli.select([src], ["alpha_en"], cmd, 0, log, lambda _s: "ok") == []
+        assert any(f"{cmd} it with --no-defer" in m for m in log.lines), log.lines
+    assert cli.select([src], ["alpha_en"], "verify", 0, MemLog(), lambda _s: "ok") == [src]
+    assert cli._ocr_targets(SimpleNamespace(args=["alpha_en"]), [src]) == []
+    # --no-defer (cli clears defer_ocr) makes it a plain source again for every command
+    [plain] = discover_sources([pair.j.root], settings=dict(pair.j.settings, defer_ocr=""))
+    assert not plain.deferred and cli._ocr_targets(SimpleNamespace(args=["alpha_en"]), [plain]) == [plain]
+    assert cli.select([plain], ["alpha_en"], "update", 0, MemLog(), lambda _s: "ok") == [plain]
+    _ = s
 
 
 # ---- standalone vs shared ---------------------------------------------------------
@@ -584,12 +608,12 @@ def test_cli_exit_code_4_when_unplugged(pair, monkeypatch, tmp_path):
 
 
 def test_shipped_clone_conf_is_the_deployed_i_preset():
-    # CoS review (BAC-260): the repo file mirrors J:\config\clone.conf instead of the old
-    # all-defaults template (auto / headroom 10); see test_deploy_guard.py.
+    # CoS review (BAC-260): the repo file is J:\config\clone.conf (38 sources) plus the five
+    # Phase 2 sources, instead of the old all-defaults template; see test_deploy_guard.py.
     from prometheus_index.clone import load_preset
     repo = Path(__file__).resolve().parents[2]
     p = load_preset(repo / "nonexistent-target", repo)
-    assert len(p.sources) == 38 and p.layout == "standalone" and p.budget_gb == 0 and p.headroom_gb == 25
+    assert len(p.sources) == 43 and p.layout == "standalone" and p.budget_gb == 0 and p.headroom_gb == 25
 
 
 # ---- BAC-251: stale target index (same ZIM and sig, different result) ----------------

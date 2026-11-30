@@ -37,6 +37,7 @@
   },
   "tesseract": {
    "version": "5.4.0.20240606",
+   "runtime_version": "5.4.0.20240606",
    "dir": "apps/tesseract",
    "exe": "tesseract.exe",
    "artifacts": [

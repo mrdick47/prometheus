@@ -30,6 +30,10 @@ from pathlib import Path
 
 PY = "3.10.11"
 TESS = "5.4.0.20240606"
+# What `tesseract --version` prints for that build ("tesseract v5.4.0.20240606", seen on the
+# unpacked tesseract.exe under wine, 2026-11-30). OCR engine IDs use this string on both paths
+# (a real run and tools.pinned_engine), so re-check it whenever TESS moves.
+TESS_RUNTIME = "5.4.0.20240606"
 KIWIX = "3.8.1"
 SEVENZIP = "26.06"
 MSVC = "14.51.36231"
@@ -105,7 +109,7 @@ def main() -> int:
         tname = f"tesseract-ocr-w64-setup-{TESS}.exe"
         subprocess.run([sz, "x", "-y", f"-o{tmp / 'tess'}", str(s / tname)], check=True, stdout=subprocess.DEVNULL)
         tess = {
-            "version": TESS, "dir": "apps/tesseract", "exe": "tesseract.exe",
+            "version": TESS, "runtime_version": TESS_RUNTIME, "dir": "apps/tesseract", "exe": "tesseract.exe",
             "artifacts": [art(s, tname, f"https://github.com/UB-Mannheim/tesseract/releases/download/v{TESS}/{tname}")],
             "install": {"kind": "7z", "from": tname},
             "files": {**tree(tmp / "tess", TESS_FILES),

@@ -18,9 +18,22 @@ def engine_id(dpi: int = DEFAULT_DPI, lang: str = DEFAULT_LANG, fingerprint: str
     return f"{base}-{fingerprint}" if fingerprint else base
 
 
+_VERSION = re.compile(r"tesseract\s+v?(\d+(?:\.\d+)+)")
+
+
+def parse_tesseract_version(text: str) -> str | None:
+    """The version as `tesseract --version` prints it - the ONE string engine IDs use, on both
+    paths: a real OCR run (ocr.probe_tesseract) and the manifest (tools.pinned_engine reads
+    tools-manifest.json's runtime_version, recorded from this output of the pinned build).
+    UB Mannheim 5.4.0.20240606 for Windows prints 'tesseract v5.4.0.20240606' (CRLF)."""
+    m = _VERSION.search(text or "")
+    return m.group(1) if m else None
+
+
 def fingerprint(version: str, traineddata_sha256: dict, lang: str = DEFAULT_LANG) -> str:
     """Tesseract identity in the engine ID: t<version>-d<12 hex of the language data hashes>.
-    tools.pinned_engine computes the same from tools-manifest.json (no Tesseract run needed)."""
+    `version` is parse_tesseract_version() of `tesseract --version`; tools.pinned_engine computes
+    the same from tools-manifest.json's runtime_version (no Tesseract run needed)."""
     d = hashlib.sha256("|".join(f"{l}:{traineddata_sha256[l]}" for l in lang.split("+")).encode()).hexdigest()
     return f"t{version}-d{d[:12]}"
 

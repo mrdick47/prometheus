@@ -45,7 +45,7 @@ from .engine import (Cancelled, Interrupted, Log, Stopper, control_path, embed_c
 from .fsutil import atomic_write_bytes, atomic_write_json, rmtree_retry
 from .lockfile import LockBusy, SourceLock, hostname
 from .ocrid import (DEFAULT_DPI, DEFAULT_LANG, OCR_VERSION, engine_id, engine_matches,  # noqa: F401
-                    fingerprint)
+                    fingerprint, parse_tesseract_version)
 from .store import IndexStore
 
 WINDOWS_TESSERACT = (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
@@ -106,8 +106,8 @@ def probe_tesseract(cmd: str, lang: str = DEFAULT_LANG) -> dict:
     if os.name == "nt":
         kw["creationflags"] = 0x08000000    # CREATE_NO_WINDOW
     v = subprocess.run([cmd, "--version"], **kw)
-    m = re.search(r"tesseract\s+v?(\d+(?:\.\d+)+)", (v.stdout or "") + (v.stderr or ""))
-    if not m:
+    version = parse_tesseract_version((v.stdout or "") + (v.stderr or ""))
+    if not version:
         raise OcrUnavailable(f"tesseract at {cmd} does not run: {(v.stderr or v.stdout or '').strip()[:200]}")
     ll = subprocess.run([cmd, "--list-langs"], **kw)
     out = (ll.stdout or "") + (ll.stderr or "")
@@ -123,8 +123,22 @@ def probe_tesseract(cmd: str, lang: str = DEFAULT_LANG) -> dict:
                 for b in iter(lambda: fh.read(1 << 20), b""):
                     h.update(b)
             shas[l] = h.hexdigest()
-    return {"version": m.group(1), "tessdata": str(tessdata) if tessdata else None, "langs": langs,
+    return {"version": version, "tessdata": str(tessdata) if tessdata else None, "langs": langs,
             "traineddata": shas}
+
+
+_WARNED: set = set()
+
+
+def warn_not_drive(how: str, cmd: str) -> None:
+    """One WARNING line (stderr) per process and binary when OCR would use a Tesseract that is not
+    the drive's and was not named on purpose (PATH or Program Files; tesseract_cmd is explicit):
+    its engine ID differs from a seeded drive's."""
+    if how not in ("PATH", "Program Files") or (how, cmd) in _WARNED:
+        return
+    _WARNED.add((how, cmd))
+    print(f"WARNING: OCR uses tesseract from {how} ({cmd}), not the drive: run `torch seed` to "
+          f"install the drive's pinned Tesseract (apps/tesseract)", file=sys.stderr, flush=True)
 
 
 def current_engine(settings: dict | None, root: Path | None) -> str:
@@ -136,6 +150,8 @@ def current_engine(settings: dict | None, root: Path | None) -> str:
         return engine_id(dpi, lang)
     if how == "drive":
         os.environ.setdefault("TESSDATA_PREFIX", str(Path(cmd).parent / "tessdata"))
+    else:
+        warn_not_drive(how, cmd)
     try:
         p = probe_tesseract(cmd, lang)
         if all(l in p["traineddata"] for l in lang.split("+")):
@@ -160,9 +176,8 @@ def real_engine(settings: dict | None = None, root: Path | None = None):
     if how == "drive":
         # the drive's language data, whatever a system install or the user environment says
         os.environ["TESSDATA_PREFIX"] = str(Path(cmd).parent / "tessdata")
-    elif how in ("PATH", "Program Files"):
-        print(f"WARNING: OCR uses tesseract from {how} ({cmd}), not the drive: run `torch seed` to "
-              f"install the drive's pinned Tesseract (apps/tesseract)", file=sys.stderr, flush=True)
+    else:
+        warn_not_drive(how, cmd)
     pytesseract.pytesseract.tesseract_cmd = cmd
     lang = (settings or {}).get("ocr_lang") or DEFAULT_LANG
     try:

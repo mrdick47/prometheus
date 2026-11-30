@@ -1,5 +1,6 @@
 """BAC-259: minimal RAG server (prometheus_index.rag) and the read-only metacheck helper."""
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -180,3 +181,23 @@ def test_torch_help_and_unknown_verb():
         assert verb in r.stdout
     r = subprocess.run([PWSH, "-NoProfile", "-File", p, "frobnicate"], capture_output=True, text=True)
     assert r.returncode == 2 and "unknown verb" in r.stdout
+
+
+def test_ai_server_never_binds_a_non_loopback_address(capsys):
+    """The RAG API (8082) is localhost only; only the Kiwix library is ever offered to the LAN."""
+    for h in ("127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost", "LOCALHOST"):
+        assert rag.is_loopback(h), h
+    for h in ("0.0.0.0", "::", "", "192.168.1.20", "10.0.0.5", "poseidon", "0", "fe80::1"):
+        assert not rag.is_loopback(h), h
+        assert rag.main(["--host", h, "--port", "1"]) == 2         # refused before anything binds
+    assert "not a loopback address" in capsys.readouterr().err
+    # default and every torch path pin 127.0.0.1; PROMETHEUS_BIND (0.0.0.0, older launchers) is
+    # never handed to the RAG server, and llamafile started by `ai start -Tier` is pinned too
+    import inspect
+    assert '"--host", default="127.0.0.1"' in inspect.getsource(rag.main)
+    torch = (Path(__file__).resolve().parents[2] / "scripts" / "torch.ps1").read_text()
+    ai = torch[torch.index("function Invoke-Ai("):torch.index("# ---- dispatch")]
+    assert "'prometheus_index.rag', '--host', '127.0.0.1'" in ai
+    assert "prometheus_index.rag --host 127.0.0.1 --port $port" in ai
+    assert "$env:PROMETHEUS_BIND = '127.0.0.1'" in ai
+    assert not re.search(r"--host'?,?\s*\$", ai)                   # no variable host anywhere

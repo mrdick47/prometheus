@@ -6,15 +6,23 @@ Model directory (``<drive>/models/embed/<name>/``):
     tokenizer.json   HF fast tokenizer
 
 Device: ``auto`` picks CUDA when onnxruntime exposes it, otherwise CPU.
+CUDA 12 / cuDNN 9 come from the ``nvidia-*-cu12`` wheels in the SAME site-packages as
+onnxruntime (the drive's apps/python when seeded): see setup_cuda. When CUDA cannot be used
+(no driver, CUDA_VISIBLE_DEVICES=-1, a CPU build, DLLs missing) ``auto`` falls back to CPU
+with one log line on stderr.
 A ``type: "hash"`` embed.json gives a deterministic dependency-free embedder
 used by the unit tests.
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import hashlib
+import io
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +71,70 @@ class HashEmbedder(Embedder):
         return _l2(out)
 
 
+_DLL_DIRS: list = []      # handles from os.add_dll_directory (kept alive for the process)
+
+
+def cuda_dll_dirs(site: Path) -> list[Path]:
+    """<site>/nvidia/<lib>/bin folders (the nvidia-*-cu12 wheels' DLLs), nothing outside <site>."""
+    root = (site / "nvidia").resolve()
+    out = []
+    for d in sorted(root.glob("*/bin")) if root.is_dir() else []:
+        d = d.resolve()
+        if d.is_dir() and root in d.parents:
+            out.append(d)
+    return out
+
+
+def _driver_present() -> bool:
+    try:
+        ctypes.CDLL("nvcuda.dll" if os.name == "nt" else "libcuda.so.1")
+        return True
+    except OSError:
+        return False
+
+
+def cuda_skip_reason(available: list[str], env: dict | None = None, driver=None) -> str | None:
+    """Why CUDA cannot be used here (None = try it). Checked before any CUDA DLL is touched."""
+    env = os.environ if env is None else env
+    driver = _driver_present if driver is None else driver
+    vis = env.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None and vis.strip() in ("", "-1"):
+        return f"CUDA_VISIBLE_DEVICES={vis.strip() or '(empty)'}"
+    if "CUDAExecutionProvider" not in available:
+        return "this onnxruntime build has no CUDA provider"
+    if not driver():
+        return "no NVIDIA driver (nvcuda.dll)" if os.name == "nt" else "no NVIDIA driver (libcuda.so.1)"
+    return None
+
+
+def setup_cuda(ort) -> str | None:
+    """Make CUDA 12 / cuDNN 9 from onnxruntime's own site-packages loadable. Only folders under
+    that site-packages are added (never a venv or a PC path). Returns a failure reason or None."""
+    site = Path(ort.__file__).resolve().parent.parent
+    dirs = cuda_dll_dirs(site)
+    if not dirs:
+        return f"no CUDA runtime wheels (nvidia-*-cu12) in {site}"
+    if hasattr(os, "add_dll_directory"):
+        for d in dirs:
+            _DLL_DIRS.append(os.add_dll_directory(str(d)))
+    if hasattr(ort, "preload_dlls"):
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                # directory="": onnxruntime's own site-packages/nvidia only (no torch lookup)
+                ort.preload_dlls(cuda=True, cudnn=True, msvc=False, directory="")
+        except Exception as e:
+            return f"preloading CUDA DLLs failed: {e}"
+        failed = [l for l in buf.getvalue().splitlines() if l.startswith("Failed to load")]
+        if failed:
+            return failed[0]
+    return None
+
+
+def _cpu_note(reason: str) -> None:
+    print(f"embed: CUDA not used ({reason}); embedding on CPU", file=sys.stderr, flush=True)
+
+
 class OnnxEmbedder(Embedder):
     def __init__(self, model_dir: Path, cfg: dict, device: str = "auto", threads: int = 0):
         import onnxruntime as ort
@@ -79,15 +151,12 @@ class OnnxEmbedder(Embedder):
         self.tok = Tokenizer.from_file(str(model_dir / cfg.get("tokenizer", "tokenizer.json")))
         self.tok.enable_truncation(max_length=self.max_len)
         self.tok.enable_padding(pad_id=cfg.get("pad_id", 0), pad_token=cfg.get("pad_token", "[PAD]"))
-        if hasattr(ort, "preload_dlls") and device != "cpu":
-            try:
-                ort.preload_dlls()  # lets pip-installed CUDA/cuDNN wheels be found
-            except Exception:
-                pass
-        avail = ort.get_available_providers()
-        want_cuda = device in ("auto", "cuda") and "CUDAExecutionProvider" in avail
-        if device == "cuda" and not want_cuda:
-            raise RuntimeError("device=cuda requested but CUDAExecutionProvider is unavailable")
+        why = None
+        if device in ("auto", "cuda"):
+            why = cuda_skip_reason(ort.get_available_providers()) or setup_cuda(ort)
+            if why and device == "cuda":
+                raise RuntimeError(f"device=cuda requested but CUDA cannot be used: {why}")
+        want_cuda = device in ("auto", "cuda") and not why
         so = ort.SessionOptions()
         so.log_severity_level = 3
         if threads:
@@ -95,6 +164,12 @@ class OnnxEmbedder(Embedder):
         providers = (["CUDAExecutionProvider"] if want_cuda else []) + ["CPUExecutionProvider"]
         self.sess = ort.InferenceSession(str(onnx_path), so, providers=providers)
         self.device = "cuda" if self.sess.get_providers()[0] == "CUDAExecutionProvider" else "cpu"
+        if want_cuda and self.device != "cuda":
+            why = "the CUDA provider did not start"
+            if device == "cuda":
+                raise RuntimeError(f"device=cuda requested but {why}")
+        if why and device == "auto":
+            _cpu_note(why)
         self.input_names = {i.name for i in self.sess.get_inputs()}
 
     def embed(self, texts, is_query=False):

@@ -863,8 +863,10 @@ def identity_view(pkgs: dict[str, str]) -> dict[str, str]:
 
 
 def compare_venv(venv: Path, man: dict) -> int:
-    """Packages that decide index content (extractor, embedder, OCR) must match before the
-    drive Python replaces a venv that built the indexes."""
+    """Full parity before the drive Python replaces a venv that built the indexes: every pinned
+    wheel (content-shaping packages, the CUDA runtime wheels, everything else) must be in the venv
+    at the same version and build, and the venv must have no CUDA runtime wheel the drive lacks.
+    Venv-only tooling (pip, pytest, ...) is listed by count, not compared."""
     raw = venv_packages(venv)
     if not raw:
         log(f"no packages found in {venv}")
@@ -874,21 +876,27 @@ def compare_venv(venv: Path, man: dict) -> int:
     if cfg.is_file():
         log(f"{cfg}: " + "; ".join(l.strip() for l in cfg.read_text(encoding="utf-8", errors="replace").splitlines()
                                     if l.strip().split("=")[0].strip() in ("home", "version", "version_info", "executable")))
-    diff = 0
-    log(f"  {'package':16} {'venv':14} {'drive (pinned)':14}")
-    for name in sorted(set(IDENTITY) | (set(have) & set(pin))):
+    names = set(IDENTITY) | set(pin) | {n for n in have if n.startswith("nvidia-")}
+    diff = content = 0
+    log(f"  {'package':24} {'venv':16} {'drive (pinned)':16}")
+    for name in sorted(names):
         a, b = have.get(name, "-"), pin.get(name, "-")
-        mark = "" if a == b else ("  <- differs (affects index content)" if name in IDENTITY else "  <- differs")
-        if a != b and name in IDENTITY:
+        mark = ""
+        if a != b:
             diff += 1
-        log(f"  {name:16} {a:14} {b:14}{mark}")
-    cuda = sorted(n for n in raw if n.startswith("nvidia-") and n not in pin)
-    if cuda and "(gpu)" in pin.get("onnxruntime", ""):
-        log(f"note: the venv also has {len(cuda)} CUDA runtime wheel(s) ({', '.join(cuda)}); the drive Python "
-            f"pins none (they are not bundled), so it uses CUDA only where the host has the CUDA 12 / cuDNN 9 "
-            f"runtime, else CPU")
-    log("OK: same index-relevant packages" if not diff else
-        f"{diff} index-relevant package(s) differ: pin the manifest to the venv's versions before switching")
+            if name in IDENTITY:
+                content += 1
+                mark = "  <- differs (affects index content)"
+            elif name.startswith("nvidia-"):
+                mark = "  <- differs (CUDA runtime: decides whether embedding runs on the GPU)"
+            else:
+                mark = "  <- differs"
+        log(f"  {name:24} {a:16} {b:16}{mark}")
+    extra = sorted(set(have) - names)
+    if extra:
+        log(f"  (venv-only, not compared: {', '.join(extra)})")
+    log("OK: full parity with the pinned wheels" if not diff else
+        f"{diff} package(s) differ ({content} index-relevant): pin the manifest to the venv's versions before switching")
     return 0 if not diff else 1
 
 

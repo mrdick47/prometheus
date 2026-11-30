@@ -1,4 +1,5 @@
 """BAC-260: the README stays in step with the code (links resolve, every torch.ps1 verb is documented)."""
+import json
 import re
 from pathlib import Path
 
@@ -76,3 +77,16 @@ def test_front_door_is_torch_only():
             if old.search(line) and not (f == "README.md" and "front door was called `prom`" in line):
                 hits.append(f"{f}:{n}: {line.strip()}")
     assert hits == []
+
+
+def test_readme_documents_seeding_and_tool_updates():
+    for anchor in ("## Setup", "### Setup / seeding a drive", "### Keeping tools updated"):
+        assert anchor in README
+    for phrase in ("torch seed", "torch tools fetch", "torch tools update --check", "torch tools update --plan",
+                   "torch tools rollback", "torch tools carry", "torch tools compare-venv", "apps\\_offline",
+                   "apps\\_staging", ".prev", "-SeedTarget", "-NoTools", "go stale", "y/N",
+                   "devtools/make_tools_manifest.py", "with a warning"):
+        assert phrase in README, phrase
+    man = json.loads((REPO / "scripts/prometheus_index/tools-manifest.json").read_text(encoding="utf-8"))
+    for t in man["tools"].values():
+        assert t["version"] in README, t["version"]       # the table shows the pinned versions

@@ -1,0 +1,7 @@
+# OCR pass (BAC-258): index ocr <source>. Install into run/venv-index on the host that runs OCR,
+# in addition to requirements.txt. Pinned: page images and therefore OCR text depend on them.
+# Also needs the Tesseract binary + eng.traineddata (docs/INDEX.md "OCR").
+pytesseract==0.3.13      # py3-none-any
+pypdfium2==5.15.2        # PDF page rasterizer, bundles PDFium (no poppler); py3-none-win_amd64 wheel
+Pillow==12.3.0           # images handed to Tesseract; cp310-win_amd64 wheel
+packaging>=21.3          # pytesseract dependency

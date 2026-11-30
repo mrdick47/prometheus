@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import extract
+from . import extract, ocr
 from .config import Source, discover_sources, source_index_dirs
 from .embed import Embedder, load_embedder
 from .engine import config_signature, job_path, source_extractor, source_signature, zim_layout
@@ -212,14 +212,17 @@ def _first_row(st: IndexStore, path: str, q) -> tuple[int, int, float] | None:
     return None
 
 
-def _hit_text(arc, layout, hit: dict, cache: dict) -> str | None:
-    """Text of a search hit, read back through its own offsets."""
+def _hit_text(arc, layout, hit: dict, cache: dict, st: IndexStore | None = None) -> str | None:
+    """Text of a search hit, read back through its own offsets (OCR text for OCR'd PDFs)."""
     path = hit["path"]
     try:
         if path not in cache:
             it = arc.get_entry_by_path(path).get_item()
-            text, _h = extract.article_text(arc, layout, path, it.mimetype, bytes(it.content))
-            cache[path] = text.encode("utf-8")
+            if st is not None:
+                text, _h = ocr.indexed_text(st, arc, layout, path, it.mimetype, bytes(it.content))
+            else:
+                text, _h = extract.article_text(arc, layout, path, it.mimetype, bytes(it.content))
+            cache[path] = extract.to_utf8(text)   # BAC-257: survives lone surrogates
         return cache[path][hit["start"]:hit["end"]].decode("utf-8", errors="replace")
     except Exception:
         return None
@@ -257,7 +260,7 @@ def self_retrieval(st: IndexStore, arc, layout, emb: Embedder, paths: list[str])
             ok += 1
             continue
         if (len(top) == SELF_RETRIEVAL_K and own >= top[-1]["score"] - TIE_EPS
-                and any(_hit_text(arc, layout, t, cache) == text for t in top)):
+                and any(_hit_text(arc, layout, t, cache, st) == text for t in top)):
             ok += 1
             ties += 1
     return {"ok": ok, "tried": tried, "ties": ties}
@@ -280,8 +283,8 @@ def read_chunk(st: IndexStore, arc, path: str, which: int = 0) -> str | None:
         return None
     e = arc.get_entry_by_path(path)
     item = e.get_item()
-    text, _h = extract.article_text(arc, extract.zim_layout(arc), path, item.mimetype,
-                                    bytes(item.content))
+    text, _h = ocr.indexed_text(st, arc, extract.zim_layout(arc), path, item.mimetype,
+                                bytes(item.content))
     text = extract.to_utf8(text)
     return text[int(rec["start"]):int(rec["end"])].decode("utf-8", errors="replace")
 
@@ -309,8 +312,8 @@ def query(srcs: list[Source], emb: Embedder, text: str, k: int = 5) -> list[dict
                 try:
                     e = arc.get_entry_by_path(h["path"])
                     item = e.get_item()
-                    full, cur = extract.article_text(arc, layout, h["path"], item.mimetype,
-                                                     bytes(item.content))
+                    full, cur = ocr.indexed_text(st, arc, layout, h["path"], item.mimetype,
+                                                 bytes(item.content))
                     full = extract.to_utf8(full)
                     snippet = full[h["start"]:h["end"]].decode("utf-8", errors="replace")
                     title = e.title

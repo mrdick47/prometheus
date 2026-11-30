@@ -11,6 +11,10 @@ resolved ON WINDOWS or under a Windows Python so platform markers such as pyread
 
     python.exe -m pip download --only-binary=:all: -d wheels -r scripts/prometheus_index/requirements.txt \
         -r <plain pins of requirements-ocr.txt>
+    # then swap the CPU onnxruntime wheel for the GPU build the drives' indexes were made with
+    # (same version, no CUDA extras: the CUDA 12 / cuDNN 9 runtime is never bundled):
+    Remove-Item wheels/onnxruntime-*.whl
+    python.exe -m pip download --only-binary=:all: --no-deps -d wheels onnxruntime-gpu==<ORT>
 
 Every artifact's sha256 is computed here from the file; every file a tool installs is hashed from
 an extraction done here (7z / unzip), so the manifest pins upstream bytes, not anything rebuilt.
@@ -30,6 +34,10 @@ from pathlib import Path
 
 PY = "3.10.11"
 TESS = "5.4.0.20240606"
+# onnxruntime build pinned for the drive Python: the GPU build, because the drive indexes were
+# embedded with onnxruntime-gpu on CUDA (POSEIDON run\venv-index, 2026-11-30). Its base
+# dependencies equal the CPU build's; its CUDA/cuDNN extras are deliberately not pinned.
+ORT = "1.23.2"
 # What `tesseract --version` prints for that build ("tesseract v5.4.0.20240606", seen on the
 # unpacked tesseract.exe under wine, 2026-11-30). OCR engine IDs use this string on both paths
 # (a real run and tools.pinned_engine), so re-check it whenever TESS moves.
@@ -142,6 +150,11 @@ def main() -> int:
         # Python: the official embeddable CPython + every wheel of the index/OCR closure
         ename = f"python-{PY}-embed-amd64.zip"
         wheels = sorted(p.name for p in (s / "wheels").glob("*.whl") if not p.name.startswith("pip-"))
+        ort = [w for w in wheels if w.lower().startswith(("onnxruntime-", "onnxruntime_"))]
+        if ort != [f"onnxruntime_gpu-{ORT}-cp310-cp310-win_amd64.whl"]:
+            sys.exit(f"wheels/: expected exactly onnxruntime_gpu-{ORT}-cp310-cp310-win_amd64.whl, found {ort}")
+        if any(w.lower().startswith("nvidia_") for w in wheels):
+            sys.exit("wheels/: nvidia-* CUDA runtime wheels are not bundled; remove them")
         py_extra = {"from": msvc_name, "members": {"msvcp140.dll": dd + "msvcp140.dll",
                                                     "msvcp140_1.dll": dd + "msvcp140_1.dll",
                                                     "msvcp140_2.dll": dd + "msvcp140_2.dll"}}

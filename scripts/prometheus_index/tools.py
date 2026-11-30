@@ -847,16 +847,29 @@ def pinned_packages(man: dict) -> dict[str, str]:
 
 IDENTITY = ("pypdf", "fonttools", "libzim", "tokenizers", "onnxruntime", "numpy", "pypdfium2", "pillow",
             "pytesseract", "cryptography")
+# One package, several builds: the GPU build installs as onnxruntime-gpu but is the same runtime
+# (same version, same CPU kernels plus the CUDA/TensorRT providers). Compared as "onnxruntime"
+# with the build shown, so GPU vs CPU still differs and GPU vs GPU matches.
+FLAVOURS = {"onnxruntime-gpu": ("onnxruntime", "gpu")}
+
+
+def identity_view(pkgs: dict[str, str]) -> dict[str, str]:
+    """Package -> version with build flavours folded in (onnxruntime-gpu 1.23.2 -> onnxruntime "1.23.2 (gpu)")."""
+    out = {}
+    for name, ver in pkgs.items():
+        base, flavour = FLAVOURS.get(name, (name, ""))
+        out[base] = f"{ver} ({flavour})" if flavour else ver
+    return out
 
 
 def compare_venv(venv: Path, man: dict) -> int:
     """Packages that decide index content (extractor, embedder, OCR) must match before the
     drive Python replaces a venv that built the indexes."""
-    have = venv_packages(venv)
-    if not have:
+    raw = venv_packages(venv)
+    if not raw:
         log(f"no packages found in {venv}")
         return 2
-    pin = pinned_packages(man)
+    have, pin = identity_view(raw), identity_view(pinned_packages(man))
     cfg = venv / "pyvenv.cfg"
     if cfg.is_file():
         log(f"{cfg}: " + "; ".join(l.strip() for l in cfg.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -869,6 +882,11 @@ def compare_venv(venv: Path, man: dict) -> int:
         if a != b and name in IDENTITY:
             diff += 1
         log(f"  {name:16} {a:14} {b:14}{mark}")
+    cuda = sorted(n for n in raw if n.startswith("nvidia-") and n not in pin)
+    if cuda and "(gpu)" in pin.get("onnxruntime", ""):
+        log(f"note: the venv also has {len(cuda)} CUDA runtime wheel(s) ({', '.join(cuda)}); the drive Python "
+            f"pins none (they are not bundled), so it uses CUDA only where the host has the CUDA 12 / cuDNN 9 "
+            f"runtime, else CPU")
     log("OK: same index-relevant packages" if not diff else
         f"{diff} index-relevant package(s) differ: pin the manifest to the venv's versions before switching")
     return 0 if not diff else 1

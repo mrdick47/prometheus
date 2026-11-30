@@ -123,7 +123,7 @@ def test_real_manifest_pins_everything():
 
 
 def test_real_manifest_wheels_cover_requirements_and_match_ocr_pins():
-    wheels = tools.pinned_packages(REAL)
+    wheels = tools.identity_view(tools.pinned_packages(REAL))   # onnxruntime-gpu counts as onnxruntime
     req = (REPO / "scripts/prometheus_index/requirements.txt").read_text()
     for line in req.splitlines():
         m = re.match(r"([A-Za-z0-9_.-]+)\s*>=\s*([\d.]+)", line)
@@ -509,3 +509,51 @@ def test_current_engine_and_ocr_plan_warn_about_a_path_tesseract(tmp_path, monke
     from prometheus_index import cli
     import inspect
     assert "current_engine(settings, s.drive)" in inspect.getsource(cli.ocr_plan)
+
+
+VENV_FIXTURE = Path(__file__).parent / "fixtures" / "J-venv-index-dist-info-20261130.txt"
+
+
+def _fake_venv(root: Path, dist_infos: list[str]) -> Path:
+    for d in dist_infos:
+        (root / "Lib/site-packages" / d).mkdir(parents=True)
+    (root / "pyvenv.cfg").write_text("home = C:\\Python310\nversion = 3.10.11\n")
+    return root
+
+
+def _fixture_dist_infos() -> list[str]:
+    return [l.strip() for l in VENV_FIXTURE.read_text(encoding="utf-8").splitlines()
+            if l.strip() and not l.startswith("#")]
+
+
+def test_manifest_and_the_index_venv_agree_on_every_content_shaping_package(tmp_path):
+    """The drive Python (seeded from the manifest) and J:'s run/venv-index (which built every
+    index) must pin the same build of every package that shapes index content."""
+    venv = tools.identity_view(tools.venv_packages(_fake_venv(tmp_path / "v", _fixture_dist_infos())))
+    pinned = tools.identity_view(tools.pinned_packages(REAL))
+    for name in tools.IDENTITY:
+        assert venv.get(name) == pinned.get(name), (name, venv.get(name), pinned.get(name))
+    assert pinned["onnxruntime"] == "1.23.2 (gpu)"
+    # the GPU build is pinned without its CUDA/cuDNN runtime (never bundled)
+    assert not any(a["file"].lower().startswith("nvidia") for a in REAL["tools"]["python"]["artifacts"])
+    gpu = [a for a in REAL["tools"]["python"]["artifacts"] if a["file"].startswith("onnxruntime")]
+    assert [(a["file"], a["sha256"], a["size"]) for a in gpu] == [
+        ("onnxruntime_gpu-1.23.2-cp310-cp310-win_amd64.whl",
+         "deba091e15357355aa836fd64c6c4ac97dd0c4609c38b08a69675073ea46b321", 244505340)]
+
+
+def test_compare_venv_matches_the_real_venv_and_still_flags_a_cpu_build(tmp_path):
+    env = dict(os.environ, PYTHONPATH=str(REPO / "scripts"))
+    drive = tmp_path / "J"
+    drive.mkdir()
+
+    def cmp(venv):
+        return subprocess.run([sys.executable, "-m", "prometheus_index.tools", "compare-venv", "--venv", str(venv),
+                               "--drive", str(drive)], capture_output=True, text=True, env=env, timeout=120)
+    r = cmp(_fake_venv(tmp_path / "gpu", _fixture_dist_infos()))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert re.search(r"onnxruntime\s+1\.23\.2 \(gpu\)\s+1\.23\.2 \(gpu\)\s*$", r.stdout, re.M)
+    assert "OK: same index-relevant packages" in r.stdout and "7 CUDA runtime wheel(s)" in r.stdout
+    cpu = [d.replace("onnxruntime_gpu-", "onnxruntime-") for d in _fixture_dist_infos() if not d.startswith("nvidia_")]
+    r = cmp(_fake_venv(tmp_path / "cpu", cpu))
+    assert r.returncode == 1 and re.search(r"onnxruntime\s+1\.23\.2\s+1\.23\.2 \(gpu\)\s+<- differs \(affects", r.stdout)

@@ -331,10 +331,10 @@
      "wheel": true
     },
     {
-     "file": "onnxruntime-1.23.2-cp310-cp310-win_amd64.whl",
-     "url": "https://files.pythonhosted.org/packages/cd/6d/738e50c47c2fd285b1e6c8083f15dac1a5f6199213378a5f14092497296d/onnxruntime-1.23.2-cp310-cp310-win_amd64.whl",
-     "sha256": "0be6a37a45e6719db5120e9986fcd30ea205ac8103fd1fb74b6c33348327a0cc",
-     "size": 13467651,
+     "file": "onnxruntime_gpu-1.23.2-cp310-cp310-win_amd64.whl",
+     "url": "https://files.pythonhosted.org/packages/21/c9/47abd3ec1f34498224d2a8f5cc4d1445eb5cc7dee8e3644b1a972619c0d2/onnxruntime_gpu-1.23.2-cp310-cp310-win_amd64.whl",
+     "sha256": "deba091e15357355aa836fd64c6c4ac97dd0c4609c38b08a69675073ea46b321",
+     "size": 244505340,
      "wheel": true
     },
     {

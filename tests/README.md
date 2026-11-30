@@ -64,3 +64,8 @@ and verify; `update` on the same ZIM re-embeds only those articles (others keep 
 resumes after a crash with only what is left and matches an uninterrupted run; a full-scan
 update lifts the cap too; search returns at most 2 hits per article. In `test_clone.py`, a
 target index at another cap (or only a different recorded cap) is stale and recopied.
+Self-retrieval (BAC-255, `tests/index/test_self_retrieval.py`): boilerplate chunks with identical
+text in many articles tie exactly and crowd the sample out of the top 3 (on main this reproduces
+"self-retrieval failed for 2/3 sampled chunks"); such ties now count as retrieved, including
+under the per-article hit limit, while wrong vectors and wrong offsets (segment checksums
+re-recorded so only self-retrieval can notice) still fail.

@@ -3,14 +3,9 @@
 $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
-$Py = $env:PROMETHEUS_PYTHON
-if (-not $Py) {
-  $venv = Join-Path $Root 'run\venv-index\Scripts\python.exe'
-  if (Test-Path $venv) { $Py = $venv }
-  elseif (Get-Command python -ErrorAction SilentlyContinue) { $Py = 'python' }
-  elseif (Get-Command py -ErrorAction SilentlyContinue) { $Py = 'py' }
-  else { Write-Error 'index: Python 3.9+ not found'; exit 2 }
-}
+. (Join-Path $ScriptDir 'lib\drive-tools.ps1')
+# the drive's apps\python first (torch seed); venv-index / PATH only with a warning
+try { $Py = Get-PrometheusPython $Root } catch { Write-Error "index: $_"; exit 2 }
 $env:PYTHONPATH = if ($env:PYTHONPATH) { "$ScriptDir;$env:PYTHONPATH" } else { $ScriptDir }
 & $Py -m prometheus_index @args
 exit $LASTEXITCODE

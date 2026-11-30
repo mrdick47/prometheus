@@ -125,6 +125,7 @@ function Find-PrometheusExe {
     $osArch = Get-PrometheusOsArch
     foreach ($name in $Names) {
         foreach ($cand in @(
+                (Join-Path (Join-Path $script:APPS_DIR "kiwix-tools") $name),   # torch seed
                 (Join-Path $script:APPS_DIR $name),
                 (Join-Path (Join-Path $script:APPS_DIR $osArch) $name),
                 (Join-Path (Join-Path $script:APPS_DIR "windows") $name),

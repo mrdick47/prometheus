@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
+. (Join-Path $ScriptDir 'lib\drive-tools.ps1')
 
 function Show-Help {
 @"
@@ -23,7 +24,18 @@ Indexes (same arguments as scripts\index.ps1; long jobs run at BelowNormal by de
   ocr --plan | ocr <source...|all>             OCR scanned PDFs (needs Tesseract, docs\INDEX.md)
 
 Copy to another drive
-  clone -To I:\ [-Yes] [-NoVerify] [source...] plan, confirm, clone, then deep-verify the target
+  clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]
+                    plan, confirm, clone, deep-verify the target, then carry + seed the drive tools
+
+Drive tools (Python, Tesseract, kiwix-tools, 7-Zip: pinned, hash-checked, from <drive>\apps)
+  seed [-Drive I:\]                            install them offline from apps\_offline
+  tools status [-Drive I:\] [-Verify]          installed vs pinned; -Verify re-hashes the files
+  tools fetch [tool...]                        download the pinned artifacts into apps\_offline
+  tools update --check | --plan                newer upstream versions | what an update would do
+  tools update [tool...] [-Yes]                plan, y/N, stage, verify, swap (keeps <tool>.prev)
+  tools rollback <tool>                        back to <tool>.prev
+  tools carry -To I:\                          copy apps\_offline to another drive (then: seed -Drive I:\)
+  tools compare-venv                           run\venv-index package versions vs the pinned wheels
 
 Long unattended runs (detached, BelowNormal, status.json + chain.log + STOP file)
   chain start [options]     e.g. chain start -Update a,b -CloneTo I:\ -ExpectCopy a,b
@@ -60,14 +72,7 @@ function Get-Rest([string[]]$A, [string[]]$WithValue, [string[]]$Flags) {
     }
     return ,$out
 }
-function Get-Py {
-    if ($env:PROMETHEUS_PYTHON) { return $env:PROMETHEUS_PYTHON }
-    $venv = Join-Path $Root 'run\venv-index\Scripts\python.exe'
-    if (Test-Path $venv) { return $venv }
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    throw 'Python not found (expected run\venv-index; see docs\INDEX.md "Install")'
-}
+function Get-Py { return (Get-PrometheusPython $Root) }   # lib\drive-tools.ps1: drive first, loud fallbacks
 function Invoke-Index([string[]]$A) {
     $saved = $env:PYTHONPATH          # index.ps1 prepends scripts\ each call; do not let it pile up
     try { & $IndexPs1 @A | Out-Host; $rc = $LASTEXITCODE } finally { $env:PYTHONPATH = $saved }
@@ -211,8 +216,14 @@ function Start-Detached([string]$File, [string[]]$ArgList, [string]$LogBase, [st
 
 # ---- kiwix ------------------------------------------------------------------------------
 function Get-KiwixTools([string]$DriveRoot) {
-    # kiwix-serve.exe / kiwix-manage.exe under <drive>\apps\windows-x86_64, unpacked on first use
-    # from <drive>\apps\kiwix-tools_win-x86_64-*.zip (the drive ships the zip, not the exe).
+    # kiwix-serve.exe / kiwix-manage.exe from <drive>\apps\kiwix-tools (torch seed: pinned and
+    # hash-checked, with its VC++ runtime next to it). Older drives: apps\windows-x86_64, unpacked
+    # on first use from apps\kiwix-tools_win-x86_64-*.zip - said out loud.
+    $seeded = Join-Path $DriveRoot 'apps\kiwix-tools'
+    if (Test-Path -LiteralPath (Join-Path $seeded 'kiwix-serve.exe')) {
+        return @{ Serve = (Join-Path $seeded 'kiwix-serve.exe'); Manage = (Join-Path $seeded 'kiwix-manage.exe') }
+    }
+    Write-Warning "kiwix-tools: $seeded is not installed; using the legacy apps\windows-x86_64 copy (run 'torch seed')"
     $bin = Join-Path $DriveRoot 'apps\windows-x86_64'
     $serve = Join-Path $bin 'kiwix-serve.exe'
     if (-not (Test-Path -LiteralPath $serve)) {
@@ -365,9 +376,9 @@ function Invoke-Ai([string[]]$A) {
 # ---- clone (plan -> confirm -> clone -> verify) -------------------------------------------
 function Invoke-Clone([string[]]$A) {
     $to = Get-Opt $A '-To'
-    if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [source...]'; return 2 }
+    if (-not $to) { Write-Host 'usage: torch.ps1 clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]'; return 2 }
     $to = Get-DriveRoot $to
-    $srcs = Get-Rest $A @('-to') @('-yes', '-noverify')
+    $srcs = Get-Rest $A @('-to') @('-yes', '-noverify', '-notools')
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to, '--plan'))
     if ($rc -ne 0) { Write-Host "plan failed (exit $rc); nothing copied"; return $rc }
     if (-not (Test-Flag $A '-Yes')) {
@@ -376,9 +387,69 @@ function Invoke-Clone([string[]]$A) {
     }
     $rc = Invoke-Index (@('clone') + $srcs + @('--to', $to))
     if ($rc -ne 0) { Write-Host "clone exit $rc; resume with the same command (copies are resumable)"; return $rc }
-    if (Test-Flag $A '-NoVerify') { return 0 }
-    Write-Host "deep verify of $to ..."
-    return (Invoke-Index @('verify', 'all', '--drive', $to, '--deep'))
+    if (-not (Test-Flag $A '-NoVerify')) {
+        Write-Host "deep verify of $to ..."
+        $rc = Invoke-Index @('verify', 'all', '--drive', $to, '--deep')
+        if ($rc -ne 0) { return $rc }
+    }
+    if (Test-Flag $A '-NoTools') { return 0 }
+    # the same pinned tools on the target: apps\_offline copied (hash-checked), then seeded offline
+    Write-Host "drive tools for $to ..."
+    $rc = Invoke-Tools @('carry', '--to', $to) $to
+    if ($rc -ne 0) { Write-Host "tools carry exit $rc (run: torch tools fetch, then torch tools carry -To $to)"; return $rc }
+    return (Invoke-Tools @('seed', '--drive', $to) $to)
+}
+
+# ---- drive tools (seed / tools) ----------------------------------------------------------
+function Invoke-Tools([string[]]$A, [string]$OtherDrive = $null) {
+    $py = Get-ToolsRunner $Root $ScriptDir @($OtherDrive)
+    $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir     # the runner ignores it (._pth); others need it
+    try { & $py -m prometheus_index.tools @A | Out-Host; $rc = $LASTEXITCODE } finally { $env:PYTHONPATH = $saved }
+    return $rc
+}
+function ConvertTo-ToolsArgs([string[]]$A) {
+    # torch-style options -> prometheus_index.tools options
+    $map = @{ '-drive' = '--drive'; '-to' = '--to'; '-venv' = '--venv'; '-yes' = '--yes'; '-verify' = '--verify';
+              '-check' = '--check'; '-plan' = '--plan'; '-offline' = '--offline' }
+    $out = @()
+    for ($i = 0; $i -lt $A.Count; $i++) {
+        $k = $A[$i].ToLower()
+        if ($map.ContainsKey($k)) {
+            $out += $map[$k]
+            if ($k -in '-drive', '-to', '-venv' -and $i + 1 -lt $A.Count) { $i++; $out += (Get-DriveRoot $A[$i]) }
+        } else { $out += $A[$i] }
+    }
+    return ,$out
+}
+function Invoke-ToolsVerb([string[]]$A) {
+    $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
+    if ($sub -notin 'status', 'fetch', 'update', 'rollback', 'carry', 'compare-venv') {
+        Write-Host 'usage: torch.ps1 tools status|fetch|update|rollback|carry|compare-venv [tool...] [-Drive X:\] (torch.ps1 help)'
+        return 2
+    }
+    $rest = ConvertTo-ToolsArgs @($A | Select-Object -Skip 1)
+    $other = Get-Opt $A '-To' (Get-Opt $A '-Drive')
+    if ($other) { $other = Get-DriveRoot $other }
+    if ($sub -eq 'update' -and -not ($rest | Where-Object { $_ -in '--check', '--plan', '--yes' })) {
+        # plan (with the stale-OCR count) -> y/N here -> apply; nothing is changed before the answer
+        $rc = Invoke-Tools (@('update', '--plan') + $rest) $other
+        if ($rc -ne 0) { return $rc }
+        $py = Get-ToolsRunner $Root $ScriptDir @($other)
+        $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir
+        try { $rows = @((& $py -m prometheus_index.tools plan-json @($rest | Where-Object { $_ -ne '--offline' })) -join "`n" | ConvertFrom-Json) }
+        finally { $env:PYTHONPATH = $saved }
+        if (-not @($rows | Where-Object { $_.state -ne 'ok' }).Count) { return 0 }
+        $ans = Read-Host 'Apply this update? [y/N]'
+        if ($ans -notmatch '^[yY]') { Write-Host 'cancelled; nothing changed'; return 0 }
+        $rest += '--yes'
+    }
+    return (Invoke-Tools (@($sub) + $rest) $other)
+}
+function Invoke-Seed([string[]]$A) {
+    $d = Get-Opt $A '-Drive'
+    $drive = Get-DriveRoot $d
+    $extra = Get-Rest $A @('-drive') @()
+    return (Invoke-Tools (@('seed', '--drive', $drive) + $extra) $drive)
 }
 
 # ---- chain ----------------------------------------------------------------------------
@@ -450,6 +521,8 @@ switch ($verb) {
         $code = Invoke-Index (@($verb) + $rest)
     }
     'clone' { $code = Invoke-Clone $rest }
+    'seed' { $code = Invoke-Seed $rest }
+    'tools' { $code = Invoke-ToolsVerb $rest }
     'chain' { $code = Invoke-Chain $rest }
     'kiwix' { $code = Invoke-Kiwix $rest }
     'ai' { $code = Invoke-Ai $rest }

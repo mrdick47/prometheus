@@ -21,6 +21,7 @@ param(
     [switch]$AllowSelfRetrievalMiss,
     [int]$StartAt = 1,
     [switch]$SelfTest,
+    [switch]$SeedTarget,
     [string]$Name = 'chain',
     [switch]$Help
 )
@@ -45,6 +46,8 @@ torch.ps1 chain start [options]      (runs this script detached at BelowNormal)
                     accept a verify whose only problem is a self-retrieval sample miss
   -StartAt N        resume at step N (earlier steps are skipped; the plan gate always runs
                     before a clone)
+  -SeedTarget       after a clone that verifies (step 9): copy the pinned drive tools
+                    (apps\_offline) to the target and install them there (step 10, torch seed)
   -SelfTest         read-only dry run: jobs check, meta check, plan gate; no writes
   -Name nightly     chain directory name prefix
 
@@ -60,7 +63,8 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 $Log = Join-Path $Dir 'chain.log'
 $Status = Join-Path $Dir 'status.json'
-$Py = if ($env:PROMETHEUS_PYTHON) { $env:PROMETHEUS_PYTHON } else { Join-Path $Root 'run\venv-index\Scripts\python.exe' }
+. (Join-Path $ScriptDir 'lib\drive-tools.ps1')
+$Py = Get-PrometheusPython $Root     # apps\python first; venv-index / PATH only with a warning
 $env:PYTHONPATH = $ScriptDir
 Set-Location $ScriptDir
 
@@ -94,6 +98,12 @@ function Idx([string[]]$IdxArgs) {
     $script:rc = $LASTEXITCODE
     W "EXIT $script:rc"
     return ,$lines
+}
+function Tools([string[]]$TArgs) {
+    W ("RUN tools " + ($TArgs -join ' '))
+    & $Py -m prometheus_index.tools @TArgs 2>&1 | ForEach-Object { Add-Content -Path $Log -Value "    $_" }
+    $script:rc = $LASTEXITCODE
+    W "EXIT $script:rc"
 }
 function Json-Tail($lines) {
     # the JSON document printed after the log lines (json.dumps(indent=1) starts with a lone [ or {)
@@ -217,6 +227,14 @@ if ($CloneTo) {
         if (-not (Verify @('all', '--drive', $CloneTo) '9-verify-target')) {
             $st.state = 'finished-with-failures'; $st.message = "target verify failures on $CloneTo (see chain.log)"
             W "CHAIN FINISHED WITH FAILURES: $($st.message)"; $st.step = 'done'; Save-Status; exit 0
+        }
+        if ($SeedTarget -and -not $SelfTest) {
+            # 10. the same pinned tools on the target: copy apps\_offline (hash-checked), seed offline
+            Step 10 'seed-target' $CloneTo
+            $null = Tools @('carry', '--to', $CloneTo)
+            if ($script:rc -eq 0) { $null = Tools @('seed', '--drive', $CloneTo) }
+            $st.exit_codes['10-seed-target'] = $script:rc; Save-Status
+            if ($script:rc -ne 0) { Stop-Chain "seeding the tools on $CloneTo failed (exit $script:rc)" }
         }
     }
 }

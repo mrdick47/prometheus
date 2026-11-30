@@ -93,6 +93,32 @@ def test_meta_allow_list_and_selftest_write_nothing(drives):
     assert not (drives.i.root / "index").exists() or not any((drives.i.root / "index").iterdir())
 
 
+def test_chain_no_defer_builds_and_clones_a_deferred_source(drives):
+    """Phase 2: Survivor Library is in defer_ocr. Without -NoDefer a chain that names it refuses to
+    start; with -NoDefer every index step gets --no-defer, and once built the source is verified,
+    planned and cloned like any other (no --no-defer needed there)."""
+    s = drives.j.zim(name="charlie_en_2026-01.zim", pages={f"A/charlie{k}": page_html(f"charlie{k}") for k in range(4)})
+    shutil.copy2(s.zim, drives.i.root / "library" / s.zim.name)
+    shutil.copy2(drives.j.root / "run/verified" / f"{s.zim.name}.verified.json", drives.i.root / "run/verified")
+    conf = drives.j.root / "config/index.conf"
+    conf.write_text(conf.read_text() + "defer_ocr = charlie_en\n")
+    r, st, log = drives.chain("nd1", "-Build", "charlie_en", "-Ocr", "charlie_en", "-CloneTo", drives.i.root)
+    assert r.returncode == 2 and st is None and "refused: charlie_en is in defer_ocr" in r.stdout + log
+    assert not (s.index_dir / "state.db").exists()
+    r, st, log = drives.chain("nd2", "-Build", "charlie_en", "-NoDefer", "-CloneTo", drives.i.root,
+                              "-ExpectCopy", "*")
+    assert r.returncode == 0, r.stdout + r.stderr + log
+    assert st["state"] == "finished-ok" and st["no_defer"] is True
+    assert "RUN index build charlie_en --no-defer --priority low" in log
+    assert "VERIFY charlie_en@" in log and "PLAN OK: 3 copies" in log and on_i(drives, "charlie_en")
+    # a plain `index status` / `torch clone` (no --no-defer) now sees the built deferred source
+    r = drives.ps("torch.ps1", "status")
+    assert "charlie_en" in r.stdout and "defer_ocr: update/rebuild/ocr need --no-defer" in r.stdout
+    # the OCR step gets the flag too (checked on the script: a real OCR run needs Tesseract)
+    src = (REPO / "scripts" / "torch-chain.ps1").read_text()
+    assert "Run-Index 4 'ocr' 'ocr' $Ocr $DeferArgs" in src and "Run-Index 1 'build' 'build' $Build $DeferArgs" in src
+
+
 def test_stop_file_and_refuse_second_start(drives):
     d = drives.j.root / "run" / "chains" / "stopme"
     d.mkdir(parents=True)
@@ -338,6 +364,27 @@ def test_kiwix_and_ai_start_use_the_detached_launcher():
     assert "-lt 6 -or $IsWindows) { return Start-DetachedWin32" in body[:600]
 
 
+def listening_addrs(port: int) -> set:
+    """Local addresses with a LISTEN socket on port (Linux /proc; empty elsewhere)."""
+    import ipaddress
+    out = set()
+    for f, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        try:
+            lines = Path(f).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for ln in lines:
+            parts = ln.split()
+            addr, p = parts[1].split(":")
+            if parts[3] != "0A" or int(p, 16) != port:
+                continue
+            raw = bytes.fromhex(addr)
+            # /proc stores each 32-bit word little-endian
+            raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))
+            out.add(str(ipaddress.ip_address(raw)))
+    return out
+
+
 def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
     """A captured/piped `torch ai start` must return while the server keeps running."""
     import time
@@ -358,7 +405,10 @@ def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
         assert f"RAG PID {pid} " in out
         os.kill(pid, 0)                                        # still running after we returned
         assert json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10).read())["ok"]
+        if sys.platform.startswith("linux"):                   # 8082 stays on localhost
+            assert listening_addrs(port) == {"127.0.0.1"}
         logs = drives.j.root / "run" / "logs"
+        assert f"RAG listening on http://127.0.0.1:{port}/" in (logs / "rag.log").read_text()
         assert (logs / "rag.log").is_file() and (logs / "rag-console.log").is_file() and (logs / "rag-console.log.err").is_file()
         if sys.platform != "win32":
             assert os.getpriority(os.PRIO_PROCESS, pid) > 0       # BelowNormal = niced (or inherited nice)

@@ -1,179 +1,363 @@
 # Prometheus
 
-Prometheus is an offline "restart civilization" knowledge drive: a Kiwix
-library, world OpenStreetMap tiles, and optional tiered llamafile models
-with RAG. Plug the drive into a computer, start the library, and browse
-without the internet.
+Prometheus is an offline "restart civilization" knowledge drive: a Kiwix library (Wikipedia,
+Stack Exchange, Gutenberg, medical and survival collections as ZIM files), world OpenStreetMap
+tiles, a vector search index over the library, and optional local AI (a RAG search API plus
+tiered llamafile models). Plug the drive into a computer, start the library, and browse without
+the internet.
 
-This git repository holds the scripts, launcher, indexer notes, and docs.
-It is completely separate from bacon-trader. Large data files (ZIM
-archives, map tiles, model weights, vector indexes, ISOs) are not stored
-in git; they live on the PROMETHEUS drive.
+This repository (<https://github.com/mrdick47/prometheus>) holds the scripts, indexer, configs and
+docs. Large data (ZIMs, map tiles, model weights, vector indexes, ISOs) is never stored in git; it
+lives on the drives. Every change goes through a pull request, and **every PR updates this README**
+when it changes how something is used (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
-## Drive layout
+Contents: [Quick start](#quick-start) · [Setup](#setup) · [Drives](#drives-j-and-i) ·
+[Commands](#commands-promps1) · [Indexes](#indexes) · [Cloning](#cloning-to-another-drive-cloneconf) ·
+[Chains](#long-unattended-runs-chains) · [OCR](#ocr-for-scanned-pdfs) ·
+[Kiwix web server](#kiwix-web-server-browse-the-library) · [Browsing and searching by hand](#browsing-and-searching-by-hand) ·
+[Local AI](#local-ai-rag-and-llamafile) · [Deploying changes](#deploying-changes-to-poseidon) ·
+[Troubleshooting](#troubleshooting) · [Reference](#reference)
 
-The repository root is meant to sit at the root of the PROMETHEUS drive
-(or be copied there). Scripts resolve the drive root from their own
-location, so they work from any Windows drive letter or any Unix mount
-point. See [docs/LAYOUT.md](docs/LAYOUT.md) for the full plan.
+## Quick start
 
-| Path | Purpose |
-| --- | --- |
-| `library/` | Kiwix ZIM files |
-| `maps/` | World OpenStreetMap ready-to-view vector tiles and a portable offline viewer |
-| `index/` | One vector index (or subdirectory) per source |
-| `models/low` | Small llamafile / GGUF (~3B) for laptops and old PCs |
-| `models/mid` | Mid llamafile / GGUF (~8B) |
-| `models/high` | Large llamafile / GGUF (14B–32B) for a gaming PC and GPU |
-| `models/embed` | Embedding model for RAG |
-| `apps/` | Portable `kiwix-serve`, `kiwix-desktop`, and llamafile runtime |
-| `iso/` | Linux ISO and offline installers (reserved; see BAC-145) |
-| `scripts/` | Auto and manual start/stop scripts |
-| `config/prometheus.conf` | Ports, paths, and hardware thresholds |
-| `config/host.conf` | Optional per-host schedule, nice/ionice, and heat limits |
-| `docs/` | Emergency README and printable one-page quick start |
-| `run/` | PID files and logs (created at runtime, not checked in) |
-
-World map coverage can be pruned later if the 1 TB drive runs short of
-space. After Phases 2–3, expect roughly 680 GB used and about 300 GB of
-headroom.
-
-## Host the library first; AI is an add-on
-
-`kiwix-serve` always starts first and is the core service. The AI
-(llamafile, then optional RAG) starts only after the library answers an
-HTTP health check. If the machine is too weak to run a model, a model
-file is missing, or the AI process crashes, the library stays up.
-
-Default URLs (see `config/prometheus.conf`; these ports are defaults,
-not values from the Linear cards):
-
-- Library: <http://127.0.0.1:8080/>
-- llamafile API: <http://127.0.0.1:8081/v1/models>
-- Optional RAG: <http://127.0.0.1:8082/> (disabled until a server path is set)
-
-From another computer on the same network, replace `127.0.0.1` with the
-host computer's address. Services bind to `0.0.0.0` by default.
-
-## Scripts
-
-Unix scripts (`.sh`) run on macOS and Linux. Windows scripts (`.ps1`)
-are PowerShell. All paths they use are relative to the drive root.
-
-A clone from GitHub does not preserve executable bits. On Linux and
-macOS, run `chmod +x scripts/*` after cloning, or run the scripts
-via `sh` or `bash` (for example `sh scripts/start-library.sh`).
-
-| Script | What it does |
-| --- | --- |
-| `scripts/start-library.sh` / `scripts/start-library.ps1` | Start kiwix-serve only |
-| `scripts/start-ai.sh` / `scripts/start-ai.ps1` | Start llamafile (and RAG if configured) after the library is healthy. Pass `low`, `mid`, or `high` to pick a tier. |
-| `scripts/start-auto.sh` / `scripts/start-auto.ps1` | Start the library first, then pick the best llamafile tier from RAM and GPU and start it. Falls back to library-only. |
-| `scripts/clone-drive` / `scripts/clone-drive.ps1` | Copy finished vector indexes (and optionally ZIMs) to another drive with checksums, resumable, `--plan` first. See [docs/INDEX.md](docs/INDEX.md). |
-| `scripts/stop.sh` / `scripts/stop.ps1` | Stop the AI (if any) then the library. Safe to run when nothing is running. |
-
-On Windows, if script execution is blocked:
+On POSEIDON (Windows), from any PowerShell or cmd window:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\start-library.ps1
+J:\scripts\prom help                     # every command, one screen
+J:\scripts\prom kiwix start              # library web server -> http://127.0.0.1:8080/
+J:\scripts\prom status                   # what is indexed, stale, running
+J:\scripts\prom update all               # refresh indexes after ZIM updates (BelowNormal)
+J:\scripts\prom clone -To I:\            # plan -> confirm -> copy indexes -> deep verify
+J:\scripts\prom ai start                 # RAG search API -> http://127.0.0.1:8082/
+J:\scripts\prom ai query "purify water with bleach"
+J:\scripts\prom kiwix stop ; J:\scripts\prom ai stop
 ```
 
-## Raw commands
+`prom` is `scripts\prom.cmd`, which runs `scripts\prom.ps1` with `-ExecutionPolicy Bypass`, so it
+works even where script execution is blocked. `.\scripts\prom.ps1 <verb>` is the same thing. All
+scripts find the drive root from their own location: run the copy on the drive you want to act on
+(or pass `-Drive`).
 
-If the scripts will not run, start the programs by hand from the drive
-root. Adjust binary names and model filenames to match what is actually
-on the drive. Full copies of these commands, including stop hints, are
-in [docs/README.md](docs/README.md) and [docs/EMERGENCY.md](docs/EMERGENCY.md).
+## Setup
 
-### Windows (PowerShell)
+### Windows host (POSEIDON is the reference)
 
-```powershell
-# Library
-.\apps\kiwix-serve.exe --port 8080 --address 0.0.0.0 (Get-ChildItem .\library\*.zim | ForEach-Object { $_.FullName })
+1. **Python 3.10+** (POSEIDON: 3.10.11) and a venv on the drive:
+   ```powershell
+   cd J:\
+   py -3.10 -m venv run\venv-index
+   run\venv-index\Scripts\pip install -r scripts\prometheus_index\requirements.txt
+   J:\scripts\prom fetch-model             # embedding model into models\embed\ (needs network once)
+   ```
+   On a CUDA host install `onnxruntime-gpu` (plus the CUDA 12 / cuDNN 9 runtime) instead of
+   `onnxruntime`; `prom status` and the logs show the device used.
+2. **OCR (optional, for scanned PDFs):** see [OCR](#ocr-for-scanned-pdfs).
+3. **Kiwix tools:** nothing to install. `apps\kiwix-tools_win-x86_64-3.8.1.zip` ships on the drive
+   and `prom kiwix start` unpacks it into `apps\windows-x86_64\` the first time.
+4. **Local LLM (optional):** put a `.llamafile` (or a GGUF plus the llamafile runtime in `apps\`)
+   in `models\low|mid|high\`. Nothing downloads a model for you.
 
-# AI (example: mid tier llamafile). Start this only after the library is up.
-.\models\mid\model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081
-```
+The venv is part of the drive (`J:\run\venv-index`). Do not change it outside an approved deploy.
 
-### macOS and Linux
+### Linux and macOS
 
 ```bash
-# Library
-./apps/kiwix-serve --port 8080 --address 0.0.0.0 library/*.zim
-
-# AI (example: mid tier llamafile). Start this only after the library is up.
-./models/mid/model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081
+python3 -m venv run/venv-index
+run/venv-index/bin/pip install -r scripts/prometheus_index/requirements.txt
+scripts/index fetch-model
+chmod +x scripts/*            # git does not keep executable bits
 ```
 
-If a platform-specific binary is under `apps/linux-x86_64/`,
-`apps/darwin-arm64/`, or `apps/windows-x86_64/`, use that path instead.
-Stop a hand-started process with Ctrl+C in its terminal, or close that
-window.
+`scripts/index`, `scripts/start-library.sh`, `scripts/start-ai.sh`, `scripts/stop.sh` and
+`scripts/update` are the POSIX equivalents. `prom.ps1` also runs under PowerShell 7 (`pwsh`), which
+is how its tests run on Linux.
 
-## Auto tier selection
+## Drives (J: and I:)
 
-The auto launcher (BAC-147) picks one shared library and search index
-and only changes the model:
+| Drive | Role | What lives there |
+| --- | --- | --- |
+| `J:\` (POSEIDON internal, ~5.5 TiB) | **Build drive.** All indexing, rebuilds and OCR run here, at BelowNormal priority. | All ZIMs (`library\`), all indexes (`index\`), scripts, venv, models, logs (`run\`). |
+| `I:\` (PRO-1TB T3 SSD) | **Grab-and-go clone.** Receives finished indexes from J:; nothing is built on I:. | A subset of ZIMs and the matching indexes, chosen by `J:\config\clone.conf`. |
 
-- **High** — discrete GPU (or plenty of unified memory on Apple Silicon)
-  and at least 32 GB RAM; Qwen 14B–32B class.
-- **Mid** — at least 16 GB RAM, or a discrete/modest GPU with at least
-  8 GB RAM; Qwen ~8B class.
-- **Low** — about 8 GB RAM, typically CPU-only; Qwen or Llama ~3B class.
-- **Library only** — less than 8 GB RAM, no usable model file, or the
-  chosen model fails to become healthy.
+Rules of thumb:
 
-If the preferred tier has no model file, the launcher walks down to a
-smaller tier before giving up.
+- Build and verify on J:, then clone to I:. Never index directly on I:.
+- I: is **standalone** (`layout=standalone`): an index is copied only when its ZIM is already on
+  I:, so I: works on its own. **Shared** (`layout=shared`, both drives carry a matching
+  `prometheus-drive.json`) lets one drive hold indexes for content on the other; use it only for
+  a drive set that always travels together.
+- The clone **budget** is I: free space minus `headroom_gb` (25 GiB) unless `budget_gb` is set.
+  When the budget runs out, sources earlier in `sources=` win.
+- I: currently has no `scripts\` or `config\`; serve or clone it from J:'s scripts with
+  `-Drive I:\` / `-To I:\`.
 
-## Self-updater (any host)
+Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db + seg-*.vec/.rec) ·
+`models\embed|low|mid|high` · `apps\` portable kiwix/llamafile · `maps\` world OSM tiles + viewer ·
+`iso\` · `custom-additions\` · `scripts\` · `config\` · `run\` (logs, PIDs, job files, venv). See
+[docs/LAYOUT.md](docs/LAYOUT.md).
 
-The updater lives on the drive, not on a particular computer. ZEUS is
-only the first always-on host; its tighter weekend-night and heat
-limits are in `config/host.conf`, not hardcoded.
+## Commands (`prom.ps1`)
 
-```bash
-./scripts/update              # POSIX sh, macOS and Linux
-./scripts/update --dry-run
-./scripts/install-schedule    # cron, systemd --user, or launchd
-./scripts/uninstall-schedule
+| Command | What it does |
+| --- | --- |
+| `prom status` / `prom jobs` | Index table (state, size, articles, chunks) / running, paused, interrupted jobs with ETA |
+| `prom build\|update\|rebuild <src...\|all>` | Build new, refresh changed, or rebuild from scratch (old index stays live until the swap) |
+| `prom verify <src...\|all> [--deep] [--drive I:\]` | Integrity check; `--deep` re-hashes every segment |
+| `prom pause\|resume\|cancel <src\|all> [--discard]` | Control a running build/update/clone/ocr from another window |
+| `prom query "text" [-k 5]` | Search the indexes from the console (one-off; loads the model each time) |
+| `prom ocr --plan` / `prom ocr <src\|all> [--no-defer]` | OCR scanned PDFs (see [OCR](#ocr-for-scanned-pdfs)) |
+| `prom clone -To I:\ [-Yes] [-NoVerify] [src...]` | Plan, confirm, copy, then deep-verify the target |
+| `prom chain start\|status\|stop\|help` | Long unattended runs (see [Chains](#long-unattended-runs-chains)) |
+| `prom kiwix start\|stop\|status [-Drive J:\|I:\] [-Port 8080] [-Lan]` | The library web server |
+| `prom ai start\|stop\|status\|query\|serve` | RAG search API on 8082 (+ llamafile with `-Tier`) |
+| `prom remove <src> [--yes]`, `prom fetch-model` | Delete one index; download the embedding model |
+
+Every index verb takes the same arguments as `scripts\index.ps1` (and `python -m prometheus_index`);
+long jobs default to `--priority low` (BelowNormal on Windows, nice 19 elsewhere). Exit codes:
+0 ok, 1 a source failed, 2 usage/unavailable, 3 cancelled, 130 interrupted (Ctrl+C / pause).
+
+## Indexes
+
+```powershell
+prom status                                   # what needs work
+prom build mdwiki_en_all                      # new source
+prom update all                               # after a ZIM update: only changed articles re-embed
+prom rebuild wikivoyage_en_all_maxi           # from scratch, swapped in when finished
+prom verify all --deep                        # J: integrity
+prom verify all --drive I:\ --deep            # J: and I:
+prom pause all ; prom resume all              # from a second window
+prom cancel wikipedia_en_all_maxi --discard   # stop and drop partial work
+```
+
+States in `prom status`: `up to date`, `stale` (ZIM changed: `update`), `cap-stale` (built with an
+older per-article cap: `update`), `model-mismatch` / extractor change (`rebuild`), `building`,
+`failed`, `orphaned`, `none`. Builds are checkpointed: a crash, power cut or Ctrl+C resumes where it
+stopped. Details: [docs/INDEX.md](docs/INDEX.md). Logs: `run\logs\index\<time>-<cmd>.log`.
+
+## Cloning to another drive (`clone.conf`)
+
+`config\clone.conf` on the **target** drive is read first, then the source drive's (I: has none, so
+`J:\config\clone.conf` is the I: preset):
+
+```ini
+[clone]
+sources=wikipedia_en_medicine_maxi, medlineplus.gov_en_all, armypubs_en_all, ...   # priority order; * wildcards
+layout=standalone        # standalone | shared | auto
+budget_gb=0              # 0 = target free space minus headroom_gb
+headroom_gb=25
 ```
 
 ```powershell
-.\scripts\update.ps1
-.\scripts\install-schedule.ps1
+prom clone -To I:\                 # shows the plan (copy / up-to-date / skip + why), asks y/N,
+                                   # copies, then runs: prom verify all --drive I:\ --deep
+prom clone -To I:\ -Yes armypubs_en_all     # one source, no prompt
+J:\scripts\index.ps1 clone --to I:\ --plan --json   # raw plan (what the chain gate reads)
 ```
 
-`run/update.lock/` prevents two hosts from updating at once and treats
-a dead or expired lock as stale. If the drive is unplugged or
-read-only, the job exits 0. Full details, including raw cron and
-schtasks lines, are in [docs/UPDATE.md](docs/UPDATE.md).
+`config/clone.conf` in this repo mirrors the deployed `J:\config\clone.conf` (I: preset: the 38
+sources above in full, `layout=standalone`, `budget_gb=0`, `headroom_gb=25`). Deploys never copy
+`config\` (see [Deploying changes](#deploying-changes-to-poseidon)). One-off overrides:
+`index.ps1 clone --headroom-gb N --layout X` (not via `prom clone`).
 
-## Repository hosting
+Copies are checksummed and resumable; re-run the same command after an interruption. A changed
+index (new extractor, cap, chunks, bytes or errors) is re-copied. ZIMs are copied only with
+`--with-content`. A source not listed in `sources=` is never cloned.
 
-This repo is local only for now, initialized at
-`/workspace/prometheus`. **BAC-142 does not name a GitHub organization,
-account, or visibility.** Do not create a GitHub (or other) remote until
-Richard approves where it should live and whether it is public or
-private.
+## Long unattended runs (chains)
 
-No license file is included: none of BAC-140–BAC-157 names a license.
+`prom chain start` runs a whole job detached at BelowNormal (it keeps going after you close the
+window) and writes `J:\run\chains\<name>-<time>\status.json`, `chain.log`, `command.txt`:
 
-## Phases (Linear project)
+```powershell
+# nightly-style: update, check, copy only what changed, verify I:
+prom chain start -Name upd -Update all -CloneTo I:\ -ExpectCopy *
+# a targeted fix with an exact copy gate and a known error allowance
+prom chain start -Update zimgit-post-disaster_en -AllowErrors zimgit-post-disaster_en=1 `
+                 -CloneTo I:\ -ExpectCopy zimgit-post-disaster_en
+prom chain start -SelfTest -Update all -CloneTo I:\ -ExpectCopy *   # read-only dry run
+prom chain status          # newest chain: state, step, last log lines
+prom chain stop            # STOP file: stops before the next step (then: prom pause all)
+prom chain help            # all options (-Build -Rebuild -Ocr -NoDefer -NoVerify -HeadroomGB -StartAt ...)
+```
 
-Tracked in the [Prometheus Linear project](https://linear.app/bacon-lab/project/prometheus-ecc96b9a459b)
-(BAC-140–BAC-157):
+Steps: 0 nothing else running → 1 build → 2 rebuild → 3 update → 4 OCR → 5 meta check (errors,
+run state; `-AllowErrors src=N`) → 6 deep verify on J: → 7 **plan gate** (copies must be inside
+`-ExpectCopy`, default = the sources this chain touched; no ZIM copies; fits in free space minus
+`-HeadroomGB`) → 8 clone → 9 deep verify of the target. Any failed gate stops the chain with the
+reason in `status.json`; resume with the same options plus `-StartAt N`.
 
-1. Prep the drive (verify the existing copy, get Richard's explicit OK,
-   format as exFAT labeled PROMETHEUS, folder layout, create this repo)
-2. Fill the library (Kiwix ZIMs, world OSM, Linux ISO)
-3. Launcher and models (this repo's start/stop scripts; library first)
-4. Index on POSEIDON (one-time GPU build, incremental hashes, eval)
-5. Upkeep on whatever host the drive is plugged into (portable
-   Saturday-night or nightly job, monthly health note, quarterly
-   model check). ZEUS is the first always-on host, not the only one.
-6. Grab-and-go readiness (atomic updates or rollback, printed quick start,
-   later offsite copy)
+**Two separate headroom settings.** `headroom_gb` in `clone.conf` (25) is the clone's own reserve:
+the plan's budget is target free space minus it, so the clone never plans past it. The chain's
+`-HeadroomGB` (default 25) is a separate, second check the chain gate applies to the same plan
+(planned bytes must fit in free space minus `-HeadroomGB`). Both must pass, so the larger one wins
+in practice; `-HeadroomGB` never changes `clone.conf`, and lowering it does not lower the clone's
+reserve.
 
-Do not format or write a physical drive from this repository's tools.
-Phase 1 formatting is a separate, explicit-OK step (BAC-140).
+## OCR for scanned PDFs
+
+Some PDFs inside ZIMs are scans with no text layer (armypubs, cd3wd, the Knots PDFs in
+zimgit-post-disaster, most of Survivor Library). `prom ocr` renders those pages with pypdfium2,
+runs Tesseract, and adds the text to the existing index. Only those articles change; nothing is
+rebuilt, and the OCR text is cached in `run\ocr-cache\` so later rebuilds reuse it.
+
+Install (once per host, at an approved deploy):
+
+1. Tesseract 5.4 for Windows (UB-Mannheim build) `tesseract-ocr-w64-setup-5.4.0.20240606.exe`,
+   silent: `tesseract-ocr-w64-setup-5.4.0.20240606.exe /S` → `C:\Program Files\Tesseract-OCR\`
+   (includes `eng` and `osd` traineddata). Or point `tesseract_cmd=` in `config\index.conf` /
+   `PROMETHEUS_TESSERACT` at a portable copy.
+2. `run\venv-index\Scripts\pip install -r scripts\prometheus_index\requirements-ocr.txt`
+   (pinned: pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0).
+
+```powershell
+prom ocr --plan                              # which PDFs, how many pages, per source
+prom ocr all                                 # every candidate (Survivor Library stays deferred)
+prom ocr survivorlibrary.com_en_all --no-defer
+prom pause all ; prom resume all             # resumable per page
+```
+
+Settings in `config\index.conf`: `ocr_dpi=300`, `ocr_lang=eng`, `ocr_workers=0` (= half the cores),
+`defer_ocr=`. Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
+book pages are slower. Details: [docs/INDEX.md](docs/INDEX.md#ocr-for-scanned-pdfs-bac-258).
+
+## Kiwix web server (browse the library)
+
+```powershell
+prom kiwix start                    # J: library -> http://127.0.0.1:8080/
+prom kiwix start -Drive I:\ -Port 8083     # the I: library at the same time -> http://127.0.0.1:8083/
+prom kiwix status [-Drive I:\]
+prom kiwix stop   [-Drive I:\]
+prom kiwix start -Lan               # also reachable from other computers (see below)
+```
+
+What it does: unpacks `apps\kiwix-tools_win-x86_64-*.zip` into `apps\windows-x86_64\` if needed,
+writes `run\kiwix\library.xml` listing every `library\*.zim` on that drive (rebuilt only when the
+set of ZIMs changes; kiwix-serve reloads it live), and runs kiwix-serve hidden with
+`--monitorLibrary`. PID: `<drive>\run\kiwix-serve.pid`; logs: `<drive>\run\logs\kiwix-serve.log*`.
+Ports: 8080 library (default), 8081 llamafile, **8082 RAG (reserved)**; use 8083+ for a second
+library.
+
+**LAN access.** By default the server listens on 127.0.0.1 only. `-Lan` listens on every IPv4
+interface; other computers then use `http://<POSEIDON's IP>:8080/` (find it with `ipconfig`).
+Windows also needs an inbound firewall rule, created once by an administrator (POSEIDON's network
+"BaconNet" is a Private profile):
+
+```powershell
+New-NetFirewallRule -DisplayName "Prometheus Kiwix 8080" -Direction Inbound -Protocol TCP `
+  -LocalPort 8080 -Profile Private -RemoteAddress LocalSubnet -Action Allow
+# remove: Remove-NetFirewallRule -DisplayName "Prometheus Kiwix 8080"
+```
+
+Without the rule Windows may show an "allow access" prompt the first time kiwix-serve listens on
+the LAN; until someone allows it, only this PC can connect. Older launchers still work:
+`scripts\start-library.ps1` / `stop.ps1` (they serve the ZIMs directly, bind per
+`config\prometheus.conf`, default `0.0.0.0`).
+
+## Browsing and searching by hand
+
+- **In a browser** (with `prom kiwix start`): <http://127.0.0.1:8080/> lists every book with
+  filters by language and category. Inside a book, the top bar has a search box: titles are
+  suggested as you type, and Enter runs a full-text search of that book. Direct URLs:
+  - an article: `http://127.0.0.1:8080/content/<zim name without .zim>/<path>`,
+    e.g. `/content/wikipedia_en_all_maxi_2026-08/A/Water_purification`;
+  - full-text search: `http://127.0.0.1:8080/search?books.name=<zim name>&pattern=water+filter`
+    (repeat `books.name=` to search several books in one go).
+  Full-text search needs the ZIM's built-in full-text index; Kiwix-published ZIMs have one.
+- **Kiwix Desktop** (no server needed): unzip `apps\kiwix-desktop_windows_x64_2.5.1.zip` anywhere
+  (e.g. `C:\Tools\kiwix-desktop`; on Linux use the `.appimage`), run `kiwix-desktop.exe`, then
+  *Open file* for one ZIM, or set *Settings → Monitor directory* to `J:\library` (or
+  `I:\library`) to list them all. It has the same title and full-text search. Kiwix Desktop
+  2.4/2.5 can fail to open or save PDFs inside ZIMs; use the browser + `prom kiwix start` for those.
+- **One ZIM without the rest:** `apps\windows-x86_64\kiwix-serve.exe --port 8090 J:\library\<file>.zim`
+  (after `prom kiwix start` has unpacked the tools once), or open it in Kiwix Desktop.
+- **PDFs and other media** live *inside* the ZIMs (Survivor Library, armypubs, cd3wd,
+  zimgit-* collections). Browse to them in Kiwix (the PDF opens in the browser's viewer and can be
+  saved). `prom query "text"` / `prom ai query "text"` print the source and article path of each
+  hit, and the AI output includes a ready `http://127.0.0.1:8080/content/...` link.
+- **Outside the ZIMs:** `maps\` (world OSM tiles and the offline viewer, see [docs/LAYOUT.md](docs/LAYOUT.md)),
+  `iso\` (offline installers), `custom-additions\` (plain files: open in Explorer),
+  `docs\EMERGENCY.md` and `docs\QUICKSTART.md` (printable instructions).
+
+## Local AI (RAG and llamafile)
+
+```powershell
+prom ai start                       # RAG search API on http://127.0.0.1:8082/ (J: indexes)
+prom ai start -Drive I:\          # also search I: sources that J: lacks (same source: J: copy wins)
+prom ai status
+prom ai query "how to set a broken leg" -K 5 -Source wikipedia_en_medicine_maxi,armypubs_en_all
+prom ai start -Tier mid             # also start a llamafile model if one is on the drive
+prom ai stop
+prom ai serve                       # run the RAG server in this window (debugging)
+```
+
+HTTP API (JSON): `/health`, `/sources`, `/query?q=TEXT&k=5&source=a,b` (top chunks with score,
+source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` (retrieves, then asks the local LLM on
+8081 to answer with citations; returns 503 when no model runs). Example:
+`Invoke-RestMethod "http://127.0.0.1:8082/query?q=boil+water&k=3&source=zimgit-water_en"`.
+
+**Speed:** search is a brute-force scan of the int8 vectors. On POSEIDON a query over all 50 J:
+indexes (33.7 M chunks) took about 7.5 minutes for the first query, so pass `-Source`/`&source=` with a few relevant
+indexes for interactive use. Fast whole-library search needs an approximate-nearest-neighbour
+index (follow-up work). llamafile tiers: low ~3B (8 GB RAM), mid ~8B (16 GB), high 14-32B (32 GB +
+GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends on the AI.
+
+## Deploying changes to POSEIDON
+
+Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
+`scripts\` only.** `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
+copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
+`layout=standalone`, `headroom_gb=25` and its 38-source list) are never overwritten.
+
+1. Merge on GitHub; note the merge SHA.
+2. List the files to copy and check them:
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/`.
+3. Back up every file that will be replaced to `J:\run\deploy-backup-<date>-pre-<sha>\`.
+4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
+   against the git blob (SHA-256 of the file = SHA-256 of `git show <sha>:<path>`).
+5. Venv changes (new pip pins, e.g. `requirements-ocr.txt`) and installers (Tesseract) only when
+   the deploy plan lists them.
+6. Smoke test: `prom status`, `prom jobs`, `prom verify <one source>`, `prom help`,
+   `prom kiwix status`.
+7. Roll back by copying the backup folder over `J:\scripts`.
+
+A drive config change is a separate, approved step: edit the one key on the drive, keep a backup,
+and first run `python -m prometheus_index.deployguard clone-conf J:\config\clone.conf <new file>`,
+which refuses a lower `headroom_gb`, a higher `budget_gb` or a different `layout`. The repo's
+`config/clone.conf` mirrors the deployed preset and a test keeps it at `layout=standalone`,
+`headroom_gb=25`.
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| "running scripts is disabled" | Use `J:\scripts\prom ...` (the .cmd) or `powershell -ExecutionPolicy Bypass -File J:\scripts\prom.ps1 ...` |
+| `prom kiwix start`: port already serving | Something else is on 8080: `prom kiwix status`, `Get-NetTCPConnection -LocalPort 8080`; or use `-Port 8083` |
+| Library list is missing a new ZIM | It refreshes on the next `prom kiwix start`; or `prom kiwix stop; prom kiwix start` |
+| Other PCs cannot open the library | Start with `-Lan`, add the firewall rule above, use POSEIDON's IP, same subnet |
+| `index: ... busy` / locked | Another job holds the source: `prom jobs`; wait, `prom pause`, or `prom cancel` |
+| State `stale` / `cap-stale` | `prom update <src>` |
+| State `model-mismatch` | Built with another model or extractor: `prom rebuild <src>` |
+| `errors=N` after a build | Look in the run log (`run\logs\index\`) for the entry; known-bad PDFs can be allowed per chain with `-AllowErrors src=N` |
+| verify: `self-retrieval failed for x/y sampled chunks` | Re-run `prom verify <src> --deep`; if it repeats, `prom update <src>`; chains can accept it with `-AllowSelfRetrievalMiss` |
+| Chain stopped | `prom chain status` shows why (gate, exit code, STOP); fix, then rerun with `-StartAt N` |
+| Clone plan wants unexpected copies | Something changed on J: since the last clone; check `prom status`, then use `-ExpectCopy` deliberately |
+| `ocr`: engine unavailable (exit 2) | Tesseract or the OCR pip packages are missing; see [OCR](#ocr-for-scanned-pdfs) |
+| RAG query very slow | Restrict with `-Source a,b`; see [Speed](#local-ai-rag-and-llamafile) |
+| `ai start` fails | `run\logs\rag.log` and `rag-console.log.err`; `prom ai serve` shows errors live |
+| Disk space | `prom clone` plans against free space minus headroom; J: needs room for a `.rebuild` copy during `rebuild` |
+
+## Reference
+
+- [docs/INDEX.md](docs/INDEX.md) indexer internals, clone details, OCR · [docs/UPDATE.md](docs/UPDATE.md)
+  self-updater and schedules · [docs/LAYOUT.md](docs/LAYOUT.md) · [docs/EMERGENCY.md](docs/EMERGENCY.md) ·
+  [docs/QUICKSTART.md](docs/QUICKSTART.md) · [tests/README.md](tests/README.md).
+- Older launchers (still supported): `start-library.ps1|.sh`, `start-ai.ps1|.sh <low|mid|high>`,
+  `start-auto.ps1|.sh`, `stop.ps1|.sh`, `clone-drive(.ps1)`, `index(.ps1)`, `update(.ps1)`,
+  `install-schedule(.ps1)`. Raw commands if no script runs:
+  `apps\windows-x86_64\kiwix-serve.exe --port 8080 J:\library\*.zim` (Linux:
+  `./apps/linux-x86_64/kiwix-serve --port 8080 library/*.zim`), and
+  `models\mid\<model>.llamafile --server --nobrowser --host 127.0.0.1 --port 8081`.
+- Self-updater: `scripts\update.ps1` / `scripts/update [--dry-run]`, schedule with
+  `install-schedule`; one host at a time via `run\update.lock\`.
+- Tracking: Linear project [Prometheus](https://linear.app/bacon-lab/project/prometheus-ecc96b9a459b)
+  (Bacon Lab). No license file has been chosen yet.

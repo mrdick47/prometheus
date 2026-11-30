@@ -125,6 +125,12 @@ function Stop-FromPidFile([string]$Name, [string]$File) {
     Write-Host "${Name}: stopped (PID $procId)"
 }
 
+function Format-Arg([string]$S) {
+    # Start-Process joins -ArgumentList with spaces and does not quote, so wrap a value in
+    # quotes only when it contains whitespace (and is not quoted already); never double-quote.
+    if ($S -match '\s' -and -not ($S.StartsWith('"') -and $S.EndsWith('"'))) { return '"' + $S + '"' }
+    return $S
+}
 function Start-Hidden([string]$File, [string[]]$ArgList, [string]$LogBase, [string]$WorkDir = $null) {
     $sp = @{ FilePath = $File; ArgumentList = $ArgList; PassThru = $true }
     if ($LogBase) { $sp.RedirectStandardOutput = "$LogBase.log"; $sp.RedirectStandardError = "$LogBase.log.err" }
@@ -192,7 +198,7 @@ function Invoke-Kiwix([string[]]$A) {
             $bind = if (Test-Flag $A '-Lan') { 'ipv4' } else { '127.0.0.1' }   # ipv4 = every IPv4 interface (kiwix-serve 3.8)
             $logDir = Join-Path $drive 'run\logs'
             New-Item -ItemType Directory -Force $logDir | Out-Null
-            $p = Start-Hidden $tools.Serve @('--library', "`"$xml`"", '--port', $port, '--address', $bind, '--monitorLibrary') (Join-Path $logDir 'kiwix-serve')
+            $p = Start-Hidden $tools.Serve @('--library', (Format-Arg $xml), '--port', $port, '--address', $bind, '--monitorLibrary') (Join-Path $logDir 'kiwix-serve')
             Set-Content -LiteralPath $pidFile -Value $p.Id
             for ($i = 0; $i -lt 90 -and -not (Test-Http $url); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http $url)) { Write-Host "kiwix-serve did not answer at $url; see $logDir\kiwix-serve.log.err"; return 1 }
@@ -223,10 +229,10 @@ function Invoke-Ai([string[]]$A) {
             if (Get-PidFromFile $pidFile) { Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"; return 0 }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
-            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', "`"$(Join-Path $logDir 'rag.log')`"",
+            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', (Format-Arg (Join-Path $logDir 'rag.log')),
                        '--kiwix-url', "http://127.0.0.1:$($conf['KIWIX_PORT'])", '--llm-url', "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])")
             $d = Get-Opt $A '-Drive'
-            if ($d) { $args2 += @('--drive', (Get-DriveRoot $d)) }
+            if ($d) { $args2 += @('--drive', (Format-Arg (Get-DriveRoot $d))) }
             New-Item -ItemType Directory -Force $logDir | Out-Null
             $env:PYTHONPATH = $ScriptDir
             $p = Start-Hidden $py $args2 (Join-Path $logDir 'rag-console') $ScriptDir   # start-up errors land here

@@ -183,3 +183,31 @@ def test_prom_kiwix_start_status_refresh_stop(drives, tmp_path):
         assert r.returncode == 0 and "library.xml is current (2 ZIMs)" in r.stdout
     finally:
         drives.ps("prom.ps1", "kiwix", "stop", "-Drive", drives.i.root)
+
+
+def test_paths_with_spaces_are_quoted_once(tmp_path, monkeypatch):
+    """CoS review of #11: --library/--log/--drive values are quoted only when they need it."""
+    d = Drives(tmp_path / "with space")
+    src = (d.j.root / "scripts" / "prom.ps1").read_text()
+    assert '"`"$xml`""' not in src and "Format-Arg $xml" in src
+    monkeypatch.setenv("RAG_PORT", str(free_port()))
+    monkeypatch.setenv("LLAMAFILE_PORT", str(free_port()))
+    try:
+        r = d.ps("prom.ps1", "ai", "start")
+        assert r.returncode == 0 and "RAG PID" in r.stdout, r.stdout + r.stderr
+        log = d.j.root / "run" / "logs" / "rag.log"
+        assert log.is_file() and "RAG listening" in log.read_text()
+        assert not any(p.name.startswith('"') for p in (d.j.root / "run" / "logs").iterdir())
+    finally:
+        d.ps("prom.ps1", "ai", "stop")
+    if KIWIX:
+        bin_dir = d.j.root / "apps" / "windows-x86_64"
+        bin_dir.mkdir(parents=True)
+        for n in ("kiwix-serve", "kiwix-manage"):
+            (bin_dir / f"{n}.exe").symlink_to(Path(KIWIX) / n)
+        port = str(free_port())
+        try:
+            r = d.ps("prom.ps1", "kiwix", "start", "-Port", port)
+            assert r.returncode == 0 and "serving" in r.stdout, r.stdout + r.stderr
+        finally:
+            d.ps("prom.ps1", "kiwix", "stop")

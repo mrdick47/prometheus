@@ -583,11 +583,13 @@ def test_cli_exit_code_4_when_unplugged(pair, monkeypatch, tmp_path):
     _ = s
 
 
-def test_shipped_clone_conf_is_all_defaults():
+def test_shipped_clone_conf_is_the_deployed_i_preset():
+    # CoS review (BAC-260): the repo file mirrors J:\config\clone.conf instead of the old
+    # all-defaults template (auto / headroom 10); see test_deploy_guard.py.
     from prometheus_index.clone import load_preset
     repo = Path(__file__).resolve().parents[2]
     p = load_preset(repo / "nonexistent-target", repo)
-    assert p.sources == [] and p.layout == "auto" and p.budget_gb == 0 and p.headroom_gb == 10
+    assert len(p.sources) == 38 and p.layout == "standalone" and p.budget_gb == 0 and p.headroom_gb == 25
 
 
 # ---- BAC-251: stale target index (same ZIM and sig, different result) ----------------

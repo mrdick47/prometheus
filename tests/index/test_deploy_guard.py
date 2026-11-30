@@ -85,10 +85,10 @@ def test_guard_refuses_removed_sources(tmp_path):
     assert g.clone_conf_weakens(BASE, BASE.replace("a, b", "a")) == ["would remove sources: b"]
     assert g.clone_conf_weakens(BASE, BASE.replace("a, b", "a, c")) == ["would remove sources: b"]
     assert g.clone_conf_weakens(BASE, BASE.replace("a, b", "a*")) == ["would remove sources: a, b"]
-    # deployed "all" (empty list) narrowed to a list is a removal too; a list widened to "all" is not
+    # deployed "all" (empty list) narrowed to a list is a removal too
     allc = BASE.replace("a, b", "")
     assert g.clone_conf_weakens(allc, BASE) == ["sources would narrow from all to 2 listed"]
-    assert g.clone_conf_weakens(BASE, allc) == []
+    assert g.clone_conf_weakens(allc, allc) == []
     d, c = tmp_path / "d.conf", tmp_path / "c.conf"
     d.write_text(BASE); c.write_text(BASE.replace("a, b", "b"))
     assert g.main(["clone-conf", str(d), str(c)]) == 1
@@ -96,6 +96,22 @@ def test_guard_refuses_removed_sources(tmp_path):
     text = CONF.read_text(encoding="utf-8").replace("ifixit_en_all, ", "")
     assert g.clone_conf_weakens(DEPLOYED_FILE.read_text(encoding="utf-8"), text) == [
         "would remove sources: ifixit_en_all"]
+
+
+def test_guard_refuses_a_missing_or_empty_sources_line(tmp_path):
+    """A candidate that drops sources= (or empties it) would clone every source: refused."""
+    dropped = BASE.replace("sources=a, b\n", "")
+    assert g.clone_conf_weakens(BASE, dropped) == [
+        "the sources= line is missing (the deployed file lists 2; a missing line would clone every source)"]
+    assert g.clone_conf_weakens(BASE, BASE.replace("a, b", "")) == [
+        "sources= is empty (the deployed file lists 2; empty would clone every source)"]
+    d, c = tmp_path / "d.conf", tmp_path / "c.conf"
+    d.write_text(DEPLOYED_FILE.read_text(encoding="utf-8"))
+    c.write_text("\n".join(l for l in CONF.read_text(encoding="utf-8").splitlines()
+                           if not l.startswith("sources=")) + "\n")
+    assert g.main(["clone-conf", str(d), str(c)]) == 1
+    # a deployed file that never had a list ("all") is unaffected
+    assert g.clone_conf_weakens(dropped, dropped) == []
 
 
 def test_guard_refuses_lower_headroom(tmp_path):
@@ -127,9 +143,9 @@ def test_guard_refuses_higher_budget():
 
 
 def test_guard_reports_every_reason_at_once():
-    # the old repo default (auto, headroom 10, all sources) would have been refused twice
+    # the old repo default (auto, headroom 10, all sources) is refused three times
     old = "[clone]\nsources=\nlayout=auto\nbudget_gb=0\nheadroom_gb=10\n"
-    assert len(g.clone_conf_weakens(CONF.read_text(encoding="utf-8"), old)) == 2
+    assert len(g.clone_conf_weakens(CONF.read_text(encoding="utf-8"), old)) == 3
     worst = "[clone]\nsources=a\nlayout=shared\nbudget_gb=9\nheadroom_gb=1\n"
     assert len(g.clone_conf_weakens(BASE, worst)) == 4
 

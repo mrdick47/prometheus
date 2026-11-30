@@ -1,0 +1,20 @@
+# Drive clone preset for I:\ (PRO-1TB, the T3_SSD). DRAFT 2026-11-29, awaiting Rick's OK.
+# Read from the TARGET drive's config/ first, then from the source drive's. I:\ has no
+# config/clone.conf, so this copy on J:\config is the one --plan uses for I:.
+# I:\ space when drafted (read-only check): 931.00 GiB total, 276.82 GiB free.
+
+[clone]
+# Only the 38 sources whose ZIM is already on I:\library and that have a finished J:\ index,
+# highest priority first (medical/survival, then reference/how-to, then Q&A sites).
+# I:\ ZIMs with no J:\ index (left out, nothing to clone): mdwiki_en_all,
+# survivorlibrary.com_en_all, wikipedia_en_all_maxi, stackoverflow.com_en_all,
+# wiktionary_en_all_nopic.
+sources=wikipedia_en_medicine_maxi, medlineplus.gov_en_all, zimgit-medicine_en, irp.fas.org_en_military-medicine, armypubs_en_all, ready.gov_en_all, zimgit-post-disaster_en, zimgit-water_en, zimgit-food-preparation_en, usda-2015_en, lrnselfreliance_en_all, cd3wdproject.org_en_all, appropedia_en_all_maxi, energypedia_en_all_maxi, gardenology.org_en_all, ifixit_en_all, libretexts.org_en_med, libretexts.org_en_bio, libretexts.org_en_chem, libretexts.org_en_phys, libretexts.org_en_eng, libretexts.org_en_math, libretexts.org_en_stats, libretexts.org_en_geo, libretexts.org_en_human, libretexts.org_en_socialsci, libretexts.org_en_biz, libretexts.org_en_k12, libretexts.org_en_workforce, wikibooks_en_all_maxi, wikivoyage_en_all_maxi, gutenberg_en_top, diy.stackexchange.com_en_all, electronics.stackexchange.com_en_all, engineering.stackexchange.com_en_all, chemistry.stackexchange.com_en_all, askubuntu.com_en_all, superuser.com_en_all
+
+# standalone mirror: an index is copied only when its ZIM is already on I:\ (no ZIMs copied).
+layout=standalone
+
+# Index bytes count toward the budget. 0 = I:\ free space minus headroom_gb
+# (276.82 - 25 = about 251.8 GiB today); recomputed from live free space at run time.
+budget_gb=0
+headroom_gb=25

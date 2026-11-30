@@ -10,6 +10,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
 . (Join-Path $ScriptDir 'lib\drive-tools.ps1')
+. (Join-Path $ScriptDir 'lib\kiwix-firewall.ps1')
 
 function Show-Help {
 @"
@@ -47,6 +48,8 @@ Kiwix web server (browse and full-text search the ZIMs in a web browser)
   kiwix start [-Drive J:\] [-Port 8080] [-Lan]  -Lan: all IPv4 interfaces (firewall rule needed)
   kiwix stop  [-Drive J:\]
   kiwix status [-Drive J:\]
+  kiwix firewall add|remove|status             the one LAN rule: inbound TCP 8080, Private
+                                               profile, LocalSubnet only (add/remove: elevated)
 
 Local AI (RAG search API on 127.0.0.1:8082; optional llamafile LLM on 8081)
   ai start [-Drive I:\] [-Tier low|mid|high]   -Tier also starts a llamafile model if present
@@ -265,6 +268,7 @@ function Update-KiwixLibrary([string]$DriveRoot, $Tools) {
 }
 function Invoke-Kiwix([string[]]$A) {
     $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
+    if ($sub -eq 'firewall') { return (Invoke-KiwixFirewall @($A | Select-Object -Skip 1) (Join-Path $ScriptDir 'torch.ps1')) }
     $drive = Get-DriveRoot (Get-Opt $A '-Drive')
     $conf = Read-Conf $drive
     $port = Get-Opt $A '-Port' $conf['KIWIX_PORT']
@@ -284,7 +288,10 @@ function Invoke-Kiwix([string[]]$A) {
             for ($i = 0; $i -lt 90 -and -not (Test-Http $url); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http $url)) { Write-Host "kiwix-serve did not answer at $url; see $logDir\kiwix-serve.log.err"; return 1 }
             Write-Host "kiwix-serve PID $kpid serving $(Join-Path $drive 'library') at $url (bound to $bind)"
-            if ($bind -eq 'ipv4') { Write-Host "LAN: http://<this-PC-IP>:$port/ works only with an inbound firewall rule for TCP $port (see README)" }
+            if ($bind -eq 'ipv4') {
+                Write-Host "LAN: http://<this-PC-IP>:$port/ works only with an inbound firewall rule for TCP $port (torch kiwix firewall status|add)"
+                if ("$port" -ne '8080') { Write-Host "note: torch kiwix firewall manages TCP 8080 only; other PCs cannot reach port $port" }
+            }
             return 0
         }
         'stop' { Stop-FromPidFile 'kiwix-serve' $pidFile; return 0 }
@@ -294,7 +301,7 @@ function Invoke-Kiwix([string[]]$A) {
             Write-Host ("kiwix-serve for {0}: {1}; {2} {3}" -f $drive, $(if ($procId) { "PID $procId" } else { 'no PID' }), $url, $(if ($ok) { 'answers' } else { 'does not answer' }))
             return $(if ($ok) { 0 } else { 1 })
         }
-        default { Write-Host 'usage: torch.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan]'; return 2 }
+        default { Write-Host 'usage: torch.ps1 kiwix start|stop|status [-Drive J:\] [-Port 8080] [-Lan] | kiwix firewall add|remove|status'; return 2 }
     }
 }
 
@@ -310,7 +317,8 @@ function Invoke-Ai([string[]]$A) {
             if (Get-PidFromFile $pidFile) { Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"; return 0 }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
-            $args2 = @('-m', 'prometheus_index.rag', '--port', $port, '--log', (Join-Path $logDir 'rag.log'),
+            # loopback only: rag.py refuses any other --host, and nothing here reads PROMETHEUS_BIND
+            $args2 = @('-m', 'prometheus_index.rag', '--host', '127.0.0.1', '--port', $port, '--log', (Join-Path $logDir 'rag.log'),
                        '--kiwix-url', "http://127.0.0.1:$($conf['KIWIX_PORT'])", '--llm-url', "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])")
             $d = Get-Opt $A '-Drive'
             if ($d) { $args2 += @('--drive', (Get-DriveRoot $d)) }
@@ -323,15 +331,19 @@ function Invoke-Ai([string[]]$A) {
             Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
             $tier = Get-Opt $A '-Tier'
             if ($tier) {
-                & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host
-                if ($LASTEXITCODE -ne 0) { Write-Host 'llamafile did not start (no model?); /query works without it' }
+                # llamafile on localhost too (prometheus.conf's PROMETHEUS_BIND=0.0.0.0 is for the
+                # older launchers; the environment wins over the file)
+                $savedBind = $env:PROMETHEUS_BIND; $env:PROMETHEUS_BIND = '127.0.0.1'
+                try { & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host; $lrc = $LASTEXITCODE }
+                finally { $env:PROMETHEUS_BIND = $savedBind }
+                if ($lrc -ne 0) { Write-Host 'llamafile did not start (no model?); /query works without it' }
             }
             return 0
         }
         'serve' {
             # foreground, for debugging: Ctrl+C stops it
             $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir
-            try { & (Get-Py) -m prometheus_index.rag --port $port --kiwix-url "http://127.0.0.1:$($conf['KIWIX_PORT'])" @(Get-Rest ($A | Select-Object -Skip 1) @() @()) | Out-Host; $rc = $LASTEXITCODE }
+            try { & (Get-Py) -m prometheus_index.rag --host 127.0.0.1 --port $port --kiwix-url "http://127.0.0.1:$($conf['KIWIX_PORT'])" @(Get-Rest ($A | Select-Object -Skip 1) @() @()) | Out-Host; $rc = $LASTEXITCODE }
             finally { $env:PYTHONPATH = $saved }
             return $rc
         }

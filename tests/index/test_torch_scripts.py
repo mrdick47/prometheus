@@ -2,6 +2,7 @@
 (pwsh) on a throwaway J:/I: pair with a hash embedder. Skipped when pwsh is not installed.
 Windows-only parts (detached Win32_Process launch, kiwix-serve.exe) are not exercised here."""
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -109,7 +110,7 @@ def test_torch_passthrough_and_clone_with_confirmation(drives):
     assert r.returncode == 0 and "alpha_en" in r.stdout
     r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "alpha_en", stdin="n\n")
     assert r.returncode == 0 and "cancelled; nothing copied" in r.stdout and not on_i(drives, "alpha_en")
-    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "-NoTools", "alpha_en")
     assert r.returncode == 0, r.stdout + r.stderr
     assert on_i(drives, "alpha_en") and not on_i(drives, "bravo_en")
     assert "deep verify of" in r.stdout
@@ -364,3 +365,85 @@ def test_ai_start_returns_at_once_with_output_piped(drives, monkeypatch):
     finally:
         p.kill() if p.poll() is None else None
         drives.ps("torch.ps1", "ai", "stop", "-Drive", drives.j.root)
+
+
+def test_torch_seed_tools_and_clone_carries_the_tools(drives, monkeypatch, tmp_path):
+    """torch seed / torch tools on a synthetic manifest; torch clone copies apps\\_offline to the
+    target and seeds it there (offline); torch tools update asks y/N before changing anything."""
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    man = k.write(tmp_path / "manifest.json")
+    monkeypatch.setenv("PROMETHEUS_TOOLS_MANIFEST", str(man))
+    j, i = drives.j.root, drives.i.root
+    r = drives.ps("torch.ps1", "clone", "-To", i, "-Yes", "alpha_en")
+    assert r.returncode != 0 and "tools carry exit" in r.stdout          # J has no tools store: said, not skipped
+    r = drives.ps("torch.ps1", "tools", "fetch")
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = drives.ps("torch.ps1", "seed")
+    assert r.returncode == 0 and "before/after" in r.stdout, r.stdout + r.stderr
+    r = drives.ps("torch.ps1", "tools", "status", "-Verify")
+    assert r.returncode == 0 and re.search(r"tesseract\s+ok", r.stdout), r.stdout
+    r = drives.ps("torch.ps1", "clone", "-To", i, "-Yes", "alpha_en")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (i / "apps/_offline/manifest.json").is_file() and (i / "apps/tesseract/tesseract.exe").is_file()
+    assert "carry:" in r.stdout
+    r = drives.ps("torch.ps1", "tools", "status", "-Drive", i)
+    assert r.returncode == 0, r.stdout
+    k.man["tools"]["kiwix-tools"]["version"] = "3.8.2"
+    k.write(man)
+    r = drives.ps("torch.ps1", "tools", "update", "-Plan")
+    assert r.returncode == 0 and "kiwix-tools" in r.stdout and "no OCR'd article goes stale" in r.stdout
+    r = drives.ps("torch.ps1", "tools", "update", stdin="n\n")
+    assert "cancelled; nothing changed" in r.stdout
+    assert json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
+    r = drives.ps("torch.ps1", "tools", "update", stdin="y\n")
+    assert r.returncode == 0 and "before/after" in r.stdout, r.stdout + r.stderr
+    assert json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.2"
+    r = drives.ps("torch.ps1", "tools", "rollback", "kiwix-tools")
+    assert r.returncode == 0 and json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
+    assert drives.ps("torch.ps1", "tools", "bogus").returncode == 2
+
+
+def test_python_and_tool_resolution_is_drive_first():
+    lib = (REPO / "scripts/lib/drive-tools.ps1").read_text(encoding="utf-8")
+    body = lib[lib.index("if ($env:PROMETHEUS_PYTHON)"):]
+    order = [body.index(x) for x in ("$env:PROMETHEUS_PYTHON", "apps\\python\\python.exe", "run\\venv-index", "Get-Command $n")]
+    assert order == sorted(order)
+    assert lib.count("Write-Warning") >= 3                                 # never a silent fallback
+    for f in ("torch.ps1", "index.ps1", "torch-chain.ps1"):
+        src = (REPO / "scripts" / f).read_text(encoding="utf-8")
+        assert "lib\\drive-tools.ps1" in src and "Get-PrometheusPython" in src, f
+        assert "venv-index\\Scripts\\python.exe" not in src, f        # only through the shared helper
+    torch = (REPO / "scripts/torch.ps1").read_text(encoding="utf-8")
+    assert torch.index("apps\\kiwix-tools") < torch.index("apps\\windows-x86_64")
+
+
+def test_chain_seed_target_carries_and_seeds_the_tools(drives, monkeypatch, tmp_path):
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    monkeypatch.setenv("PROMETHEUS_TOOLS_MANIFEST", str(k.write(tmp_path / "manifest.json")))
+    k.stock(drives.j.root)
+    r, st, log = drives.chain("seed", "-Update", "alpha_en", "-CloneTo", drives.i.root, "-ExpectCopy", "*",
+                              "-NoVerify", "-SeedTarget")
+    assert r.returncode == 0 and st["state"] == "finished-ok", r.stdout + r.stderr + log
+    assert st["exit_codes"]["10-seed-target"] == 0 and "RUN tools carry" in log and "RUN tools seed" in log
+    assert (drives.i.root / "apps/python/python.exe").is_file()
+
+
+def test_tools_runner_is_unpacked_from_the_pinned_zip_only(tmp_path):
+    """Windows runs `torch tools` with apps\\_runner, a bare copy of the pinned embeddable Python
+    (so apps\\python can be swapped). The unpack step is OS-neutral; check it here."""
+    from test_tools import Kit
+    k = Kit(tmp_path / "kit")
+    a = [x for x in k.man["tools"]["python"]["artifacts"] if x["file"] == "python-embed.zip"][0]
+    zip_, runner = k.store / "python-embed.zip", tmp_path / "apps" / "_runner"
+    lib = REPO / "scripts/lib/drive-tools.ps1"
+    ps = lambda sha: subprocess.run([PWSH, "-NoProfile", "-Command",                            # noqa: E731
+                                     f". '{lib}'; Install-ToolsRunner '{zip_}' '{sha}' '{runner}'"],
+                                    capture_output=True, text=True, timeout=120)
+    r = ps("0" * 64)
+    assert r.returncode != 0 and "is not the pinned" in (r.stdout + r.stderr) and not runner.exists()
+    r = ps(a["sha256"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (runner / "python310._pth").read_bytes() == b"python310.zip\r\n.\r\n..\\..\\scripts\r\n"
+    assert (runner / ".runner-sha256").read_text() == a["sha256"] and (runner / "python.exe").is_file()

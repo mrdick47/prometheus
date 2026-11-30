@@ -1,0 +1,384 @@
+"""Drive tools (torch seed / torch tools): pinned manifest, offline seed, hash checks, staged
+update with .prev and rollback, busy refusal, carry to another drive, OCR staleness.
+Uses a small synthetic manifest (zip / wheel / embeddable-Python shaped artifacts) plus checks of
+the real scripts/prometheus_index/tools-manifest.json. No network: fetch uses file:// URLs."""
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from prometheus_index import ocr, ocrid, tools
+
+REPO = Path(__file__).resolve().parents[2]
+REAL = json.loads((REPO / "scripts/prometheus_index/tools-manifest.json").read_text(encoding="utf-8"))
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def zbytes(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for k, v in files.items():
+            z.writestr(k, v)
+    return buf.getvalue()
+
+
+class Kit:
+    """A synthetic manifest whose artifacts live in <base>/store (file:// URLs)."""
+
+    def __init__(self, base: Path, tess_version="5.4.0.20240606", eng=b"ENG-DATA-1", kx=b"serve-v1"):
+        self.store = base / "store"
+        self.store.mkdir(parents=True, exist_ok=True)
+        tz = zbytes({"tesseract.exe": b"TESS " + tess_version.encode(), "tessdata/eng.traineddata": eng,
+                     "tessdata/configs/txt": b"tessedit_create_txt 1", "doc/unused.html": b"x"})
+        kz = zbytes({"kiwix-serve.exe": kx, "kiwix-manage.exe": b"manage"})
+        rt = zbytes({"rt.data/data/msvcp140.dll": b"MSVCP"})
+        whl = zbytes({"demo/__init__.py": b"VALUE = 1\n", "demo-1.0.dist-info/METADATA": b"Name: demo\nVersion: 1.0\n",
+                      "demo-1.0.dist-info/RECORD": b"", "demo-1.0.data/data/demo.dll": b"DLL",
+                      "demo-1.0.data/scripts/demo-cli": b"#!python"})
+        emb = zbytes({"python.exe": b"PYEXE", "python310._pth": b"python310.zip\r\n.\r\n", "python310.zip": b"PK"})
+        arts = {f"tess-{tess_version}.zip": tz, "kiwix.zip": kz, "rt.whl": rt, "demo-1.0-py3-none-any.whl": whl,
+                "python-embed.zip": emb}
+        for k, v in arts.items():
+            (self.store / k).write_bytes(v)
+        A = lambda name, **kw: {"file": name, "url": (self.store / name).as_uri(), "sha256": sha(arts[name]),  # noqa: E731
+                                "size": len(arts[name]), **kw}
+        self.man = {"format": 1, "tools": {
+            "tesseract": {"version": tess_version, "dir": "apps/tesseract", "exe": "tesseract.exe",
+                          "artifacts": [A(f"tess-{tess_version}.zip")],
+                          "install": {"kind": "zip", "from": f"tess-{tess_version}.zip"},
+                          "files": {"tesseract.exe": sha(b"TESS " + tess_version.encode()),
+                                    "tessdata/eng.traineddata": sha(eng), "tessdata/configs/txt": sha(b"tessedit_create_txt 1")}},
+            "kiwix-tools": {"version": "3.8.1", "dir": "apps/kiwix-tools", "exe": "kiwix-serve.exe",
+                            "artifacts": [A("kiwix.zip"), A("rt.whl")],
+                            "install": {"kind": "zip", "from": "kiwix.zip",
+                                        "extra": [{"from": "rt.whl", "members": {"msvcp140.dll": "rt.data/data/msvcp140.dll"}}]},
+                            "files": {"kiwix-serve.exe": sha(kx), "kiwix-manage.exe": sha(b"manage"), "msvcp140.dll": sha(b"MSVCP")}},
+            "python": {"version": "3.10.11", "dir": "apps/python", "exe": "python.exe",
+                       "artifacts": [A("python-embed.zip"), A("demo-1.0-py3-none-any.whl", wheel=True)],
+                       "install": {"kind": "python-embed", "from": "python-embed.zip",
+                                   "pth": ["python310.zip", ".", "Lib\\site-packages", "..\\..\\scripts", "import site"]},
+                       "files": {"python.exe": sha(b"PYEXE")}},
+        }}
+
+    def write(self, path: Path) -> Path:
+        path.write_text(json.dumps(self.man), encoding="utf-8")
+        return path
+
+    def stock(self, drive: Path, only=None):
+        """Put the artifacts in <drive>/apps/_offline (what fetch or carry would do)."""
+        for t, e in self.man["tools"].items():
+            if only and t not in only:
+                continue
+            for a in e["artifacts"]:
+                d = drive / "apps/_offline" / t / a["file"]
+                d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.store / a["file"], d)
+
+
+def run(drive: Path, man: Path, *args, stdin=""):
+    env = dict(os.environ, PROMETHEUS_TOOLS_MANIFEST=str(man), PYTHONPATH=str(REPO / "scripts"))
+    return subprocess.run([sys.executable, "-m", "prometheus_index.tools", *args, "--drive", str(drive)],
+                          capture_output=True, text=True, env=env, input=stdin, timeout=120)
+
+
+@pytest.fixture
+def kit(tmp_path):
+    k = Kit(tmp_path)
+    drive = tmp_path / "J"
+    drive.mkdir()
+    return k, drive, k.write(tmp_path / "manifest.json")
+
+
+# -- the real manifest -----------------------------------------------------------
+def test_real_manifest_pins_everything():
+    t = REAL["tools"]
+    assert REAL["format"] == 1 and list(t) == ["7zip", "tesseract", "kiwix-tools", "python"]
+    for name, e in t.items():
+        assert e["dir"].startswith("apps/") and e["exe"] in e["files"] or name == "python"
+        for a in e["artifacts"]:
+            assert re.fullmatch(r"[0-9a-f]{64}", a["sha256"]) and a["size"] > 0, a
+            assert a["url"].startswith("https://") and a["url"].endswith(a["file"]), a
+        for f, h in e["files"].items():
+            assert re.fullmatch(r"[0-9a-f]{64}", h) and ".." not in f, (name, f)
+    tess = t["tesseract"]
+    assert tess["install"]["kind"] == "7z" and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", tess["version"])
+    assert {"tesseract.exe", "libtesseract-5.dll", "tessdata/eng.traineddata", "tessdata/configs/txt"} <= set(tess["files"])
+    assert "tessdata/osd.traineddata" not in tess["files"]     # default page segmentation: no OSD
+    assert t["kiwix-tools"]["dir"] == "apps/kiwix-tools"        # not apps/windows-x86_64 (may hold other things)
+    assert {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"} <= set(t["kiwix-tools"]["files"])
+    py = t["python"]
+    assert py["install"]["pth"][3] == "..\\..\\scripts" and "msvcp140.dll" in py["files"]
+
+
+def test_real_manifest_wheels_cover_requirements_and_match_ocr_pins():
+    wheels = tools.pinned_packages(REAL)
+    req = (REPO / "scripts/prometheus_index/requirements.txt").read_text()
+    for line in req.splitlines():
+        m = re.match(r"([A-Za-z0-9_.-]+)\s*>=\s*([\d.]+)", line)
+        if m:
+            name = m.group(1).lower()
+            assert name in wheels, name
+            assert tuple(map(int, wheels[name].split(".")[:2])) >= tuple(map(int, m.group(2).split(".")[:2])), name
+    ocr_req = (REPO / "scripts/prometheus_index/requirements-ocr.txt").read_text()
+    hashes = set(re.findall(r"sha256:([0-9a-f]{64})", ocr_req))
+    for name, ver in re.findall(r"^([a-z0-9-]+)==([\d.]+)", ocr_req, re.M):
+        assert wheels[name] == ver, (name, wheels[name], ver)
+        a = [a for a in REAL["tools"]["python"]["artifacts"] if a.get("wheel") and a["file"].lower().startswith(name + "-")][0]
+        assert a["sha256"] in hashes, name        # the very file requirements-ocr.txt allows
+    assert all("win_amd64" in a["file"] or "none-any" in a["file"] for a in REAL["tools"]["python"]["artifacts"] if a.get("wheel"))
+    assert "pyreadline3" in wheels                # Windows-only dependency (resolved on Windows)
+
+
+def test_tools_module_is_standard_library_only():
+    """torch.ps1 runs it with a bare embeddable Python (no numpy) before anything is installed."""
+    code = ("import sys, builtins; real = builtins.__import__\n"
+            "def guard(n, *a, **k):\n"
+            "    if n.split('.')[0] in ('numpy', 'libzim', 'onnxruntime', 'tokenizers', 'pypdf', 'PIL'): raise ImportError(n)\n"
+            "    return real(n, *a, **k)\n"
+            "builtins.__import__ = guard\n"
+            "import prometheus_index.tools as t; print(t.pinned_engine(t.load_manifest(), 300, 'eng'))")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONPATH=str(REPO / "scripts")))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().startswith("ocr-tesseract-v1-pdfium-r300-eng-t5.4.0.20240606-d")
+
+
+# -- seed / status ----------------------------------------------------------------
+def test_seed_refuses_without_offline_artifacts_then_installs_offline(kit):
+    k, drive, man = kit
+    r = run(drive, man, "seed")
+    assert r.returncode == 1 and "missing" in r.stdout and not (drive / "apps/tesseract").exists()
+    k.stock(drive)
+    r = run(drive, man, "seed")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "before/after" in r.stdout and "5.4.0.20240606" in r.stdout
+    assert (drive / "apps/tesseract/tessdata/eng.traineddata").read_bytes() == b"ENG-DATA-1"
+    assert not (drive / "apps/tesseract/doc").exists()          # only the pinned files are kept
+    assert (drive / "apps/kiwix-tools/msvcp140.dll").read_bytes() == b"MSVCP"
+    py = drive / "apps/python"
+    assert (py / "python310._pth").read_bytes() == b"python310.zip\r\n.\r\nLib\\site-packages\r\n..\\..\\scripts\r\nimport site\r\n"
+    assert (py / "Lib/site-packages/demo/__init__.py").is_file() and (py / "demo.dll").read_bytes() == b"DLL"
+    assert (py / "Lib/site-packages/demo-1.0.dist-info/INSTALLER").read_bytes() == b"prometheus-torch-tools\n"
+    assert not list(py.rglob("demo-cli"))
+    rec = json.loads((drive / "apps/tesseract/.torch-tool.json").read_text())
+    assert rec["version"] == "5.4.0.20240606" and rec["tessdata"]["eng"] == sha(b"ENG-DATA-1")
+    assert (drive / "apps/_offline/manifest.json").is_file()
+    assert run(drive, man, "status", "--verify").returncode == 0
+    assert "nothing to do" in run(drive, man, "seed").stdout
+    (drive / "apps/tesseract/tesseract.exe").write_bytes(b"tampered")
+    r = run(drive, man, "status", "--verify")
+    assert r.returncode == 1 and "modified" in r.stdout
+    assert run(drive, man, "resolve", "kiwix-tools").stdout.strip().endswith("kiwix-serve.exe")
+
+
+def test_bad_artifact_hash_is_refused_and_nothing_swapped(kit):
+    k, drive, man = kit
+    k.stock(drive)
+    p = drive / "apps/_offline/tesseract/tess-5.4.0.20240606.zip"
+    b = bytearray(p.read_bytes())
+    b[0] ^= 1
+    p.write_bytes(bytes(b))
+    r = run(drive, man, "seed", "tesseract")
+    assert r.returncode == 1 and "sha256" in r.stdout and not (drive / "apps/tesseract").exists()
+
+
+def test_staged_file_not_matching_manifest_is_not_swapped_in(kit, tmp_path):
+    k, drive, man = kit
+    k.stock(drive)
+    assert run(drive, man, "seed").returncode == 0
+    k.man["tools"]["kiwix-tools"]["files"]["kiwix-serve.exe"] = "0" * 64
+    k.man["tools"]["kiwix-tools"]["version"] = "3.8.2"
+    k.write(man)
+    r = run(drive, man, "update", "--yes")
+    assert r.returncode == 1 and "does not verify" in r.stderr
+    assert json.loads((drive / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
+    assert not (drive / "apps/kiwix-tools.prev").exists()
+
+
+# -- fetch ----------------------------------------------------------------------
+def test_fetch_downloads_pinned_files_and_refuses_a_wrong_hash(kit):
+    k, drive, man = kit
+    r = run(drive, man, "fetch")
+    assert r.returncode == 0, r.stderr
+    assert not tools.missing_artifacts(drive, k.man, list(k.man["tools"]))
+    (k.store / "kiwix.zip").write_bytes(b"evil")
+    (drive / "apps/_offline/kiwix-tools/kiwix.zip").unlink()
+    r = run(drive, man, "fetch", "kiwix-tools")
+    assert r.returncode == 1 and "not kept" in r.stderr
+    assert not (drive / "apps/_offline/kiwix-tools/kiwix.zip").exists()
+    assert not list((drive / "apps/_offline/kiwix-tools").glob("*.part"))
+
+
+# -- update / rollback / busy / OCR staleness -------------------------------------
+def ocr_db(drive: Path, source: str, engines: list[str]):
+    d = drive / "index" / source
+    d.mkdir(parents=True)
+    con = sqlite3.connect(d / "state.db")
+    con.execute("CREATE TABLE ocr_text(path TEXT PRIMARY KEY, hash TEXT NOT NULL, engine TEXT, pages INTEGER, text BLOB, created REAL)")
+    con.executemany("INSERT INTO ocr_text VALUES (?,?,?,?,?,?)", [(f"p{i}", "h", e, 1, b"", 0) for i, e in enumerate(engines)])
+    con.commit()
+    con.close()
+
+
+def test_update_plan_counts_stale_ocr_then_applies_keeps_prev_and_rolls_back(kit, tmp_path):
+    k, drive, man = kit
+    k.stock(drive)
+    assert run(drive, man, "seed").returncode == 0
+    old_engine = tools.pinned_engine(k.man, 300, "eng")
+    ocr_db(drive, "alpha", [old_engine, old_engine, "ocr-tesseract-v1-pdfium-r300-eng"])
+    # a new Tesseract with the SAME language data: the version alone changes the engine ID
+    k2 = Kit(tmp_path / "k2", tess_version="5.5.1.20260101")
+    k.man["tools"]["tesseract"] = k2.man["tools"]["tesseract"]
+    k.write(man)
+    k2.stock(drive, only=["tesseract"])
+    r = run(drive, man, "update", "--plan")
+    assert r.returncode == 0 and "3 of 3 OCR'd article(s) would go stale" in r.stdout, r.stdout
+    assert json.loads((drive / "apps/tesseract/.torch-tool.json").read_text())["version"] == "5.4.0.20240606"
+    r = run(drive, man, "update", stdin="n\n")
+    assert "cancelled; nothing changed" in r.stdout
+    r = run(drive, man, "update", stdin="y\n")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert re.search(r"tesseract\s+5\.4\.0\.20240606\s+\w{12}\s+5\.5\.1\.20260101\s+\w{12}", r.stdout)
+    assert (drive / "apps/tesseract.prev/tesseract.exe").read_bytes() == b"TESS 5.4.0.20240606"
+    assert "nothing to update" in run(drive, man, "update", "--plan").stdout
+    r = run(drive, man, "rollback", "tesseract")
+    assert r.returncode == 0 and (drive / "apps/tesseract/tesseract.exe").read_bytes() == b"TESS 5.4.0.20240606"
+    assert (drive / "apps/tesseract.prev/tesseract.exe").read_bytes() == b"TESS 5.5.1.20260101"
+    assert run(drive, man, "rollback", "tesseract").returncode == 0          # and forward again
+    assert (drive / "apps/tesseract/tesseract.exe").read_bytes() == b"TESS 5.5.1.20260101"
+
+
+def test_same_tesseract_reinstalled_makes_nothing_stale(kit, tmp_path):
+    k, drive, man = kit
+    k.stock(drive)
+    assert run(drive, man, "seed").returncode == 0
+    ocr_db(drive, "alpha", [tools.pinned_engine(k.man, 300, "eng")] * 2)
+    k.man["tools"]["kiwix-tools"]["version"] = "3.8.1-b"      # some other tool changes
+    k.write(man)
+    r = run(drive, man, "update", "--plan")
+    assert "Tesseract is not in this update; no OCR'd article goes stale" in r.stdout
+    assert tools.stale_ocr(drive, tools.pinned_engine(k.man, 300, "eng")) == (0, 2)
+
+
+def test_update_refuses_while_jobs_or_servers_run(kit):
+    k, drive, man = kit
+    k.stock(drive)
+    assert run(drive, man, "seed").returncode == 0
+    k.man["tools"]["kiwix-tools"]["version"] = "3.8.9"
+    k.write(man)
+    (drive / "run").mkdir()
+    (drive / "run/kiwix-serve.pid").write_text(str(os.getpid()))
+    r = run(drive, man, "update", "--yes")
+    assert r.returncode == 3 and "kiwix-serve is running" in r.stdout
+    (drive / "run/kiwix-serve.pid").unlink()
+    (drive / "run/index-jobs").mkdir()
+    (drive / "run/index-jobs/alpha.json").write_text(json.dumps({"state": "running", "mode": "ocr", "pid": os.getpid()}))
+    r = run(drive, man, "update", "--yes")
+    assert r.returncode == 3 and "ocr job for alpha is running" in r.stdout
+    assert run(drive, man, "rollback", "kiwix-tools").returncode == 3
+    (drive / "run/index-jobs/alpha.json").write_text(json.dumps({"state": "finished", "pid": os.getpid()}))
+    (drive / "run/chains/c1").mkdir(parents=True)
+    (drive / "run/chains/c1/launcher.pid").write_text("999999999")          # exited long ago
+    assert run(drive, man, "update", "--yes").returncode == 0
+    assert json.loads((drive / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.9"
+
+
+def test_carry_then_seed_the_other_drive_offline(kit, tmp_path):
+    k, drive, man = kit
+    k.stock(drive)
+    other = tmp_path / "I"
+    other.mkdir()
+    r = run(drive, man, "carry", "--to", str(other))
+    assert r.returncode == 0 and "copied" in r.stdout
+    assert "0 artifact(s)" in run(drive, man, "carry", "--to", str(other)).stdout      # resumable / idempotent
+    shutil.rmtree(k.store)                                                         # no "internet"
+    assert run(other, man, "seed").returncode == 0
+    assert run(other, man, "status", "--verify").returncode == 0
+
+
+def test_compare_venv(kit, tmp_path):
+    k, drive, man = kit
+    venv = tmp_path / "venv"
+    (venv / "Lib/site-packages/demo-1.0.dist-info").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = C:\\Program Files\\Python310\nversion = 3.10.11\n")
+    r = run(drive, man, "compare-venv", "--venv", str(venv))
+    assert r.returncode == 0 and "home = C:\\Program Files\\Python310" in r.stdout    # the base the venv needs
+    assert re.search(r"demo\s+1\.0\s+1\.0", r.stdout)
+    (venv / "Lib/site-packages/numpy-1.26.4.dist-info").mkdir()                    # index-relevant and not pinned
+    r = run(drive, man, "compare-venv", "--venv", str(venv))
+    assert r.returncode == 1 and re.search(r"numpy\s+1\.26\.4\s+-\s+<- differs", r.stdout)
+
+
+@pytest.mark.skipif(not (shutil.which("7z") or shutil.which("7za")), reason="7-Zip (p7zip) not installed")
+def test_7z_kind_unpacks_with_7zip_and_keeps_only_pinned_files(kit, tmp_path):
+    k, drive, man = kit
+    src = tmp_path / "inst"
+    (src / "tessdata").mkdir(parents=True)
+    (src / "tesseract.exe").write_bytes(b"T7")
+    (src / "tessdata/eng.traineddata").write_bytes(b"E7")
+    (src / "uninstall.exe").write_bytes(b"U")
+    arc = k.store / "setup.7z"
+    subprocess.run([shutil.which("7z") or shutil.which("7za"), "a", str(arc), "."], cwd=src, check=True, capture_output=True)
+    b = arc.read_bytes()
+    k.man["tools"] = {"tesseract": {"version": "9.9.9.1", "dir": "apps/tesseract", "exe": "tesseract.exe",
+                                    "artifacts": [{"file": "setup.7z", "url": arc.as_uri(), "sha256": sha(b), "size": len(b)}],
+                                    "install": {"kind": "7z", "from": "setup.7z"},
+                                    "files": {"tesseract.exe": sha(b"T7"), "tessdata/eng.traineddata": sha(b"E7")}}}
+    k.write(man)
+    assert run(drive, man, "fetch").returncode == 0
+    r = run(drive, man, "seed")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "7-Zip from PATH" in r.stderr                       # off Windows: said out loud
+    assert sorted(p.name for p in (drive / "apps/tesseract").rglob("*") if p.is_file()) == \
+        [".torch-tool.json", "eng.traineddata", "tesseract.exe"]
+
+
+# -- OCR engine identity / Tesseract resolution -----------------------------------
+def test_engine_fingerprint_and_matching():
+    fp = ocrid.fingerprint("5.4.0.20240606", {"eng": "a" * 64})
+    assert re.fullmatch(r"t5\.4\.0\.20240606-d[0-9a-f]{12}", fp)
+    base, full = ocrid.engine_id(), ocrid.engine_id(300, "eng", fp)
+    assert full == f"{base}-{fp}" and ocr.engine_id is ocrid.engine_id
+    assert ocrid.engine_matches(full, full) and ocrid.engine_matches(full, base) and ocrid.engine_matches(base, base)
+    assert not ocrid.engine_matches(base, full)                  # an article OCR'd before fingerprints: stale
+    assert not ocrid.engine_matches(ocrid.engine_id(300, "eng", ocrid.fingerprint("5.5.0", {"eng": "a" * 64})), full)
+    assert not ocrid.engine_matches(ocrid.engine_id(300, "eng+fra"), base)
+    assert ocrid.fingerprint("5.4.0", {"eng": "a" * 64}) != ocrid.fingerprint("5.4.0", {"eng": "b" * 64})
+    pinned = REAL["tools"]["tesseract"]
+    assert tools.pinned_engine(REAL, 300, "eng") == ocrid.engine_id(
+        300, "eng", ocrid.fingerprint(pinned["version"], {"eng": pinned["files"]["tessdata/eng.traineddata"]}))
+
+
+def test_tesseract_resolution_order(tmp_path, monkeypatch):
+    drive = tmp_path / "D"
+    exe = drive / "apps/tesseract" / ("tesseract.exe" if os.name == "nt" else "tesseract")
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"x")
+    monkeypatch.delenv("PROMETHEUS_TESSERACT", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: "/usr/bin/tesseract")
+    assert ocr.locate_tesseract({}, drive) == (str(exe), "drive")                     # drive before PATH
+    other = tmp_path / "t.exe"
+    other.write_bytes(b"x")
+    assert ocr.locate_tesseract({"tesseract_cmd": str(other)}, drive) == (str(other), "tesseract_cmd")
+    assert ocr.locate_tesseract({}, tmp_path / "nodrive") == ("/usr/bin/tesseract", "PATH")
+
+
+def test_real_tesseract_probe_fingerprint():
+    cmd = shutil.which("tesseract")
+    if not cmd:
+        pytest.skip("tesseract not installed")
+    p = ocr.probe_tesseract(cmd)
+    assert re.fullmatch(r"\d+(\.\d+)+", p["version"]) and "eng" in p["langs"] and len(p["traineddata"]["eng"]) == 64
+    assert ocr.current_engine({}, None) == ocrid.engine_id(300, "eng", ocrid.fingerprint(p["version"], p["traineddata"]))

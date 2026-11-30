@@ -70,3 +70,8 @@ every page in order without leaking the raised limit, a cyclic tree and a broken
 lone surrogates from a broken ToUnicode CMap or a JSON sidecar become U+FFFD (valid pairs are
 joined, valid text is untouched), the extractor ID is unchanged, and a ZIM with both PDFs builds,
 queries and deep-verifies with 0 errors.
+Self-retrieval (BAC-255, `tests/index/test_self_retrieval.py`): boilerplate chunks with identical
+text in many articles tie exactly and crowd the sample out of the top 3 (on main this reproduces
+"self-retrieval failed for 2/3 sampled chunks"); such ties now count as retrieved, including
+under the per-article hit limit, while wrong vectors and wrong offsets (segment checksums
+re-recorded so only self-retrieval can notice) still fail.

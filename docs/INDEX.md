@@ -241,7 +241,10 @@ venv but do not install dependencies themselves.
 
 On a CUDA host use `onnxruntime-gpu` (plus the CUDA 12 / cuDNN 9 runtime, e.g. the
 `nvidia-*-cu12` pip wheels) instead of `onnxruntime`. `scripts/index status` and
-the log show which device was used.
+the log show which device was used. The drive Python (`torch seed`) pins
+`onnxruntime-gpu` 1.23.2, the build POSEIDON's indexes were made with, without the
+CUDA runtime wheels; `torch tools compare-venv` treats `onnxruntime` and
+`onnxruntime-gpu` as one package and shows the build, so CPU vs GPU still differs.
 
 ## OCR for scanned PDFs (BAC-258)
 

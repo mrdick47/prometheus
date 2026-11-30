@@ -80,3 +80,21 @@ the full 64-bit process pseudo-handle and `BELOW_NORMAL_PRIORITY_CLASS`, checks 
 it back; failure, a wrong read-back or an exception logs a warning (also on stderr when stdout is
 JSON); POSIX reaches nice 19; `build`/`update`/`rebuild`/`verify`/`clone` apply it with `--priority
 low`, and `--priority normal`, `status`, `jobs` and `query` do not.
+OCR (BAC-258, `tests/index/test_ocr.py`, PDFs from `tests/index/pdfgen.py`):
+* **Mocked engine** (a fake renderer and recognizer, no Tesseract needed):
+  * Only no-text PDFs are candidates; an empty HTML page is not.
+  * A build never creates the `ocr_text` table.
+  * The OCR pass embeds the text in place: same `sig` and `extractor`, own `ocr_engine` ID.
+    Query snippets, deep verify and self-retrieval read the OCR text, and a second run does
+    nothing.
+  * A crash keeps finished pages and the rerun OCRs only the rest; cancel commits nothing;
+    pause waits until resume.
+  * A failing page is logged and skipped; all pages failing is an error and leaves the PDF
+    pending.
+  * A rebuild re-uses the OCR cache instead of OCRing again, a full-scan update keeps the OCR
+    text, and a changed PDF is pending again.
+  * An unfinished index is refused, `ocr` is a low-priority command, and a missing tesseract
+    binary gives a clear error.
+* **Real engine** (`test_real_tesseract_end_to_end`, skipped unless Tesseract, pypdfium2 and
+  Pillow are installed): a two-page bitmap-only PDF is built, flagged as needs OCR, read back
+  by Tesseract and indexed.

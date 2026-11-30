@@ -387,10 +387,15 @@ class Run:
                      f"(model {emb.name}, device {emb.device})")
 
         pending: list[tuple[str, str, list[str], list[tuple[int, int]]]] = []
+        pending_ocr: list[tuple] = []   # OCR text re-used from run/ocr-cache (BAC-258)
         seen: list[int] = []
         pend_chunks = 0
         counters = {"embedded_articles": 0, "unchanged": 0, "skipped_nontext": 0,
-                    "errors": 0, "needs_ocr_pdfs": 0}
+                    "errors": 0, "needs_ocr_pdfs": 0, "ocr_from_cache": 0}
+        from . import ocr as ocrmod
+        ocr_engine = ocrmod.engine_id(int(self.settings.get("ocr_dpi", ocrmod.DEFAULT_DPI) or
+                                          ocrmod.DEFAULT_DPI),
+                                      self.settings.get("ocr_lang") or ocrmod.DEFAULT_LANG)
         t_start = time.time()
         last_ctl = 0.0
 
@@ -402,13 +407,14 @@ class Run:
                       cursor=i, chunks=store.stats()["chunks"] if state != "running" else None)
 
         def flush(i: int):
-            nonlocal pending, seen, pend_chunks
+            nonlocal pending, pending_ocr, seen, pend_chunks
             texts = [t for (_p, _h, ts, _o) in pending for t in ts]
             vecs = embed_chunks(emb, texts, self.batch)
             recs, arts = pack_pending(pending)
-            store.checkpoint(vecs, recs, arts, seen, i, extra_meta={"state_note": "checkpoint"})
+            store.checkpoint(vecs, recs, arts, seen, i, extra_meta={"state_note": "checkpoint"},
+                             ocr_rows=pending_ocr)
             self.checkpoints += 1
-            pending, seen, pend_chunks = [], [], 0
+            pending, pending_ocr, seen, pend_chunks = [], [], [], 0
             lock.heartbeat()
             progress(i)
             if self.crash_after is not None and self.checkpoints >= self.crash_after:
@@ -473,8 +479,16 @@ class Run:
                         else extract.sidecar_text(self.layout, content, raw))
                 tb = extract.to_utf8(text)
                 if mt.startswith("application/pdf") and len(tb) < self.min_pdf:
-                    counters["needs_ocr_pdfs"] += 1
-                    log.warn(f"{src.id}: {path}: no text layer (needs OCR), recorded without chunks")
+                    hit = ocrmod.read_cache(src, h, ocr_engine)
+                    if hit is not None:   # OCR'd before (e.g. ahead of a rebuild): re-use it
+                        text = hit[0]
+                        tb = extract.to_utf8(text)
+                        pending_ocr.append((path, h, ocr_engine, hit[1], text))
+                        counters["ocr_from_cache"] += 1
+                    else:
+                        counters["needs_ocr_pdfs"] += 1
+                        log.warn(f"{src.id}: {path}: no text layer (needs OCR), recorded without "
+                                 f"chunks; run index ocr {src.id}")
                 offs = extract.chunk_offsets(tb, max_chunks=cap_now)
                 chunks = [tb[s:e].decode("utf-8") for s, e in offs]
                 pending.append((path, h, chunks, offs))
@@ -594,6 +608,9 @@ class Run:
                 h = extract.article_hash(content, raw)
                 text = (extract.entry_to_text(mt, content) if raw is None
                         else extract.sidecar_text(self.layout, content, raw))
+                o = store.ocr_text(path, h)     # an OCR'd PDF keeps its OCR text (BAC-258)
+                if o is not None:
+                    text = o[0]
                 tb = extract.to_utf8(text)
                 offs = extract.chunk_offsets(tb, max_chunks=cap_now)
                 chunks = [tb[s:e].decode("utf-8") for s, e in offs]

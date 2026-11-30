@@ -9,6 +9,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import numpy as np
+
 from . import extract
 from .config import Source, discover_sources, source_index_dirs
 from .embed import Embedder, load_embedder
@@ -174,17 +176,13 @@ def verify_source(src: Source, emb_sig: str | None, deep=False, samples=5, emb: 
             res["sampled"] = checked
             # Self-retrieval: re-read a chunk through its offsets, re-embed it, expect it as a top hit.
             if emb is not None and not problems and rows:
-                ok = tried = 0
-                for path, h, _n in rows[:min(samples, 3)]:
-                    hit = read_chunk(st, arc, path)
-                    if hit is None:
-                        continue
-                    tried += 1
-                    q = emb.embed([hit], is_query=False)[0]
-                    top = st.search(q, k=3)
-                    if any(t["path"] == path for t in top):
-                        ok += 1
+                sr = self_retrieval(st, arc, layout, emb, [r[0] for r in rows[:min(samples, 3)]])
+                ok, tried = sr["ok"], sr["tried"]
                 res["self_retrieval"] = f"{ok}/{tried}"
+                if sr["ties"]:
+                    res["self_retrieval_ties"] = sr["ties"]
+                    notes.append(f"{sr['ties']}/{tried} sampled chunks tie with identical-text chunks in "
+                                 f"other articles (boilerplate); counted as retrieved")
                 if tried and ok < tried:
                     problems.append(f"self-retrieval failed for {tried - ok}/{tried} sampled chunks")
         if problems:
@@ -192,6 +190,77 @@ def verify_source(src: Source, emb_sig: str | None, deep=False, samples=5, emb: 
     finally:
         st.close()
     return res
+
+
+SELF_RETRIEVAL_K = 3
+# Identical text gives identical int8 vectors, so duplicates score exactly the same; the margin
+# only absorbs float rounding between the search's block product and a single-row product.
+TIE_EPS = 1e-4
+
+
+def _first_row(st: IndexStore, path: str, q) -> tuple[int, int, float] | None:
+    """(seg, row, score) of an article's first stored chunk; the score against q is computed
+    the way search() computes it."""
+    row = st.article_by_path(path)
+    if not row or not row[4]:
+        return None
+    _aid, _h, seg, row0, _n = row
+    for s, vecs, _recs in st.iter_segments():
+        if s == seg:
+            v = np.asarray(vecs[row0:row0 + 1], dtype=np.float32)
+            return seg, int(row0), float((v @ q / 127.0)[0])
+    return None
+
+
+def _hit_text(arc, layout, hit: dict, cache: dict) -> str | None:
+    """Text of a search hit, read back through its own offsets."""
+    path = hit["path"]
+    try:
+        if path not in cache:
+            it = arc.get_entry_by_path(path).get_item()
+            text, _h = extract.article_text(arc, layout, path, it.mimetype, bytes(it.content))
+            cache[path] = text.encode("utf-8")
+        return cache[path][hit["start"]:hit["end"]].decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+
+def self_retrieval(st: IndexStore, arc, layout, emb: Embedder, paths: list[str]) -> dict:
+    """Re-read each article's first chunk through its stored offsets, re-embed it and search.
+
+    Retrieved when that exact stored chunk (segment and row) is among the top SELF_RETRIEVAL_K
+    hits. (Before BAC-255 any hit from the same article counted, which let a chunk with wrong
+    offsets pass on a sibling chunk.) BAC-255: boilerplate
+    (site headers, "Back Matter / Index / Glossary", login pages) gives byte-identical chunks
+    in many articles; they tie exactly with the sample and can fill the top hits, so the sample
+    itself may not be returned. Such a sample still counts as retrieved, but only when
+      * its own stored vector scores at least as high as the last returned hit (it ties into
+        the top hits), and
+      * a returned hit reads back, through that hit's offsets, to exactly the sample's text.
+    Wrong vectors (own score drops), wrong offsets (re-read text differs from what was embedded,
+    so the own vector no longer matches) and broken hit records (hit text differs) still fail.
+    """
+    ok = tried = ties = 0
+    cache: dict = {}
+    for path in paths:
+        text = read_chunk(st, arc, path)
+        if text is None:
+            continue
+        tried += 1
+        q = emb.embed([text], is_query=False)[0]
+        top = st.search(q, k=SELF_RETRIEVAL_K)
+        first = _first_row(st, path, q)
+        if first is None:
+            continue
+        seg, row, own = first
+        if any(t["seg"] == seg and t["row"] == row for t in top):
+            ok += 1
+            continue
+        if (len(top) == SELF_RETRIEVAL_K and own >= top[-1]["score"] - TIE_EPS
+                and any(_hit_text(arc, layout, t, cache) == text for t in top)):
+            ok += 1
+            ties += 1
+    return {"ok": ok, "tried": tried, "ties": ties}
 
 
 def read_chunk(st: IndexStore, arc, path: str, which: int = 0) -> str | None:

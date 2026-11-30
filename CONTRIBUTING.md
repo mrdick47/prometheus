@@ -15,7 +15,7 @@ a Linear card in Bacon Lab / Prometheus (put `BAC-NNN` in the branch name and PR
    python -m pip install pytest libzim numpy pypdf      # plus scripts/prometheus_index/requirements*.txt
    python -m pytest tests -q
    ```
-   - PowerShell tests (`tests/index/test_prom_scripts.py`, parse checks) run when `pwsh` is on
+   - PowerShell tests (`tests/index/test_torch_scripts.py`, parse checks) run when `pwsh` is on
      PATH; install PowerShell 7 to run them on Linux. Scripts must stay ASCII and Windows
      PowerShell 5.1 compatible (POSEIDON runs 5.1).
    - Real-engine OCR tests run when `tesseract` is installed; Kiwix server tests run when

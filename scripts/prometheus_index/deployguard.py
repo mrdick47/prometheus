@@ -8,7 +8,9 @@
         same rule applies, so a deploy never deletes anything outside scripts/.
     python -m prometheus_index.deployguard clone-conf <deployed clone.conf> <candidate>
         exit 0 when the candidate is not weaker than the deployed file, else 1 with reasons:
-        a lower headroom_gb, a higher (or newly non-zero) budget_gb, or a different layout.
+        a lower headroom_gb, a higher (or newly non-zero) budget_gb, a different layout, or a
+        source the deployed file lists that the candidate drops. Adding sources (or
+        reordering them) is accepted: that is how new indexes reach the clone.
 
 Both checks only read files.
 """
@@ -59,6 +61,15 @@ def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
         why.append(f"layout would change from {d['layout']} to {c['layout']}")
     if (d["budget_gb"] == 0 and c["budget_gb"] != 0) or (d["budget_gb"] and c["budget_gb"] > d["budget_gb"]):
         why.append(f"budget_gb would change from {d['budget_gb']:g} to {c['budget_gb']:g}")
+    # sources: an empty list means "every source" (clone.load_preset). Entries are compared as
+    # written (wildcards included), so dropping or rewriting a deployed entry is a removal.
+    if c["sources"]:
+        if not d["sources"]:
+            why.append(f"sources would narrow from all to {len(c['sources'])} listed")
+        else:
+            gone = [s for s in d["sources"] if s not in set(c["sources"])]
+            if gone:
+                why.append("would remove sources: " + ", ".join(gone))
     return why
 
 

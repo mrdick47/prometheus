@@ -307,8 +307,9 @@ list.
    * The indexer finds it there without PATH changes. Otherwise set `tesseract_cmd=` in
      `config/index.conf` or `PROMETHEUS_TESSERACT`.
 2. Python packages, pinned, into the indexer venv:
-   `run\venv-index\Scripts\python.exe -m pip install -r scripts\prometheus_index\requirements-ocr.txt`
-   (pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0).
+   `run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`
+   (pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0, and pytesseract's dependency
+   packaging 26.4, each pinned with the sha256 of every file PyPI publishes for it).
 3. Check: `scripts\index.ps1 ocr --plan` lists candidates. A missing binary or language file
    makes `index ocr` exit 2 with the exact thing to install.
 

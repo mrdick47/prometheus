@@ -16,7 +16,8 @@ Started and stopped by ``scripts\\torch.ps1 ai start|stop|status``. Standard lib
 
 Search is the indexer's brute-force int8 scan (store.search) over every searched index, so
 latency grows with the number of chunks; narrow it with &source= on large drive sets.
-Binds 127.0.0.1 by default. Nothing here downloads or installs a model.
+Binds 127.0.0.1 only: --host must be a loopback address (127.0.0.0/8, ::1 or localhost); the
+API is never offered to the LAN. Nothing here downloads or installs a model.
 """
 from __future__ import annotations
 
@@ -191,9 +192,22 @@ def make_handler(rag: Rag, default_k: int = 5):
     return H
 
 
+def is_loopback(host: str) -> bool:
+    """True for addresses that only this computer can reach (the RAG API never listens on the LAN)."""
+    import ipaddress
+    h = (host or "").strip().strip("[]")
+    if h.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="prometheus_index.rag", description=__doc__.splitlines()[0])
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="loopback only (127.0.0.1, ::1, localhost); anything else is refused")
     p.add_argument("--port", type=int, default=0, help="default RAG_PORT from prometheus.conf (8082)")
     p.add_argument("--drive", action="append", default=[], help="extra drive root (repeatable)")
     p.add_argument("-k", type=int, default=5)
@@ -205,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--log", help="append output and the access log to this file (torch.ps1 ai start "
                                  "uses run\\logs\\rag.log)")
     a = p.parse_args(argv)
+    if not is_loopback(a.host):
+        print(f"refused: --host {a.host} is not a loopback address. The RAG API (port 8082) only "
+              f"listens on this computer; use 127.0.0.1. For the LAN, share the Kiwix library "
+              f"(torch kiwix start -Lan) instead.", file=sys.stderr)
+        return 2
     if a.log:
         Path(a.log).parent.mkdir(parents=True, exist_ok=True)
         sys.stdout = sys.stderr = open(a.log, "a", encoding="utf-8", buffering=1)

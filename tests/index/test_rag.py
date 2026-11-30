@@ -156,7 +156,7 @@ def test_metacheck_reads_meta_without_writing(env, two, capsys):
 
 
 PWSH = shutil.which("pwsh")
-SCRIPTS = ["prom.ps1", "prom-chain.ps1"]
+SCRIPTS = ["torch.ps1", "torch-chain.ps1"]
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell (pwsh) not installed")
@@ -172,8 +172,8 @@ def test_powershell_scripts_parse_and_are_ascii(name):
 
 
 @pytest.mark.skipif(not PWSH, reason="PowerShell (pwsh) not installed")
-def test_prom_help_and_unknown_verb():
-    p = str(REPO / "scripts" / "prom.ps1")
+def test_torch_help_and_unknown_verb():
+    p = str(REPO / "scripts" / "torch.ps1")
     r = subprocess.run([PWSH, "-NoProfile", "-File", p, "help"], capture_output=True, text=True)
     assert r.returncode == 0
     for verb in ("status", "clone -To", "chain start", "kiwix start", "ai start", "ocr"):

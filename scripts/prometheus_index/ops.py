@@ -282,7 +282,7 @@ def read_chunk(st: IndexStore, arc, path: str, which: int = 0) -> str | None:
     item = e.get_item()
     text, _h = extract.article_text(arc, extract.zim_layout(arc), path, item.mimetype,
                                     bytes(item.content))
-    text = text.encode("utf-8")
+    text = extract.to_utf8(text)
     return text[int(rec["start"]):int(rec["end"])].decode("utf-8", errors="replace")
 
 
@@ -311,7 +311,7 @@ def query(srcs: list[Source], emb: Embedder, text: str, k: int = 5) -> list[dict
                     item = e.get_item()
                     full, cur = extract.article_text(arc, layout, h["path"], item.mimetype,
                                                      bytes(item.content))
-                    full = full.encode("utf-8")
+                    full = extract.to_utf8(full)
                     snippet = full[h["start"]:h["end"]].decode("utf-8", errors="replace")
                     title = e.title
                 except Exception:

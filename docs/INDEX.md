@@ -261,8 +261,12 @@ scripts/index pause|resume|cancel armypubs_en_all
     logical CPUs), one thread each.
   * The page texts are joined, normalised and chunked like any other text and embedded.
   * Only the OCR'd articles get new rows; nothing else is touched.
-* **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng`. It is stored per
-  article and in meta `ocr_engine`, `ocr_articles`, `ocr_pending` and `ocr_completed`. The
+* **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng-t<version>-d<hash>`:
+  the base, then the Tesseract version and 12 hex of the sha256 of the language data (the
+  fingerprint). It is stored per article and in meta `ocr_engine`, `ocr_articles`, `ocr_pending`
+  and `ocr_completed`. An article OCR'd by another engine ID is stale: `ocr --plan` lists it and
+  `ocr` redoes it in place (`torch tools update --plan` counts them before a Tesseract update). A
+  rebuild re-uses the cache whatever the fingerprint and keeps the ID that made the text. The
   source signature and `extractor` stay the same, so OCR never makes an index model-mismatch
   or forces a rebuild.
 * **Where the text lives:** the PDF has no text to re-extract, so the OCR text goes in an
@@ -296,6 +300,10 @@ reports only the PDFs it re-read. `ocr --plan` scans the index itself and is the
 list.
 
 ### Install (Windows, e.g. POSEIDON)
+
+Preferred: `torch seed` (README "Setup / seeding a drive") installs the same Tesseract build,
+portable, into `<drive>\apps\tesseract` from the pinned installer (unpacked, never run), and the
+indexer uses it first. The manual route below is the fallback (the indexer warns when it uses it):
 
 1. Tesseract 5.4.0 (UB Mannheim build, the upstream-recommended Windows binary):
    `tesseract-ocr-w64-setup-5.4.0.20240606.exe` from

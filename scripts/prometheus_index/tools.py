@@ -645,7 +645,11 @@ def apply(drive: Path, man: dict, rows: list[dict], allow_fetch: bool) -> int:
         before = tool_state(drive, man, t)
         staged = stage / t
         log(f"{t}: building {man['tools'][t]['version']} in {staged} ...")
-        build_tool(drive, man, t, staged)
+        try:
+            build_tool(drive, man, t, staged)
+        except BaseException:
+            shutil.rmtree(staged, ignore_errors=True)     # a failed build leaves nothing behind
+            raise
         swap_in(drive, man, t, staged)
         after = tool_state(drive, man, t, verify=True)
         if after["state"] != "ok":

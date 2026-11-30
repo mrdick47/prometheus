@@ -205,6 +205,7 @@ def test_staged_file_not_matching_manifest_is_not_swapped_in(kit, tmp_path):
     assert r.returncode == 1 and "does not verify" in r.stderr
     assert json.loads((drive / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
     assert not (drive / "apps/kiwix-tools.prev").exists()
+    assert not (drive / "apps/_staging/kiwix-tools").exists()
 
 
 # -- fetch ----------------------------------------------------------------------

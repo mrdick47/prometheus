@@ -239,12 +239,17 @@ extractor identity. A fresh host should install from that file rather than
 picking packages by hand. `scripts/index` and `scripts/index.ps1` use the
 venv but do not install dependencies themselves.
 
-On a CUDA host use `onnxruntime-gpu` (plus the CUDA 12 / cuDNN 9 runtime, e.g. the
+On a CUDA host use `onnxruntime-gpu` plus the CUDA 12 / cuDNN 9 runtime (the
 `nvidia-*-cu12` pip wheels) instead of `onnxruntime`. `scripts/index status` and
 the log show which device was used. The drive Python (`torch seed`) pins
-`onnxruntime-gpu` 1.23.2, the build POSEIDON's indexes were made with, without the
-CUDA runtime wheels; `torch tools compare-venv` treats `onnxruntime` and
-`onnxruntime-gpu` as one package and shows the build, so CPU vs GPU still differs.
+`onnxruntime-gpu` 1.23.2 and the seven `nvidia-*-cu12` wheels at the versions in
+POSEIDON's index venv (the build the indexes were made with); `embed.py` loads
+them only from the drive Python's own `site-packages/nvidia/*/bin` (only the
+NVIDIA driver comes from the host) and otherwise embeds on CPU with one log line,
+`embed: CUDA not used (<reason>); embedding on CPU` (no driver,
+`CUDA_VISIBLE_DEVICES=-1`, a CPU build, a DLL that does not load).
+`torch tools compare-venv` expects full parity with the pinned wheels, CUDA
+runtime included.
 
 ## OCR for scanned PDFs (BAC-258)
 

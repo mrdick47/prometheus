@@ -526,6 +526,18 @@ def _fixture_dist_infos() -> list[str]:
             if l.strip() and not l.startswith("#")]
 
 
+def _generator():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("make_tools_manifest", REPO / "devtools/make_tools_manifest.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _dist_name(f: str) -> str:
+    return f.split("-")[0].lower().replace("_", "-")
+
+
 def test_manifest_and_the_index_venv_agree_on_every_content_shaping_package(tmp_path):
     """The drive Python (seeded from the manifest) and J:'s run/venv-index (which built every
     index) must pin the same build of every package that shapes index content."""
@@ -534,15 +546,52 @@ def test_manifest_and_the_index_venv_agree_on_every_content_shaping_package(tmp_
     for name in tools.IDENTITY:
         assert venv.get(name) == pinned.get(name), (name, venv.get(name), pinned.get(name))
     assert pinned["onnxruntime"] == "1.23.2 (gpu)"
-    # the GPU build is pinned without its CUDA/cuDNN runtime (never bundled)
-    assert not any(a["file"].lower().startswith("nvidia") for a in REAL["tools"]["python"]["artifacts"])
     gpu = [a for a in REAL["tools"]["python"]["artifacts"] if a["file"].startswith("onnxruntime")]
     assert [(a["file"], a["sha256"], a["size"]) for a in gpu] == [
         ("onnxruntime_gpu-1.23.2-cp310-cp310-win_amd64.whl",
          "deba091e15357355aa836fd64c6c4ac97dd0c4609c38b08a69675073ea46b321", 244505340)]
 
 
-def test_compare_venv_matches_the_real_venv_and_still_flags_a_cpu_build(tmp_path):
+# The CUDA 12 / cuDNN 9 runtime onnxruntime-gpu 1.23.2 loads, at the versions installed in POSEIDON's
+# run/venv-index on 2026-11-30, with the sha256 of each PyPI py3-none-win_amd64 wheel.
+CUDA_PINS = {
+    "nvidia_cublas_cu12-12.9.2.10": ("623f43027d40d44ceadf0043f002bd25cf353e8f13ce90b9a87057019f560661", 553162896),
+    "nvidia_cuda_nvrtc_cu12-12.9.86": ("72972ebdcf504d69462d3bcd67e7b81edd25d0fb85a2c46d3ea3517666636349", 76408187),
+    "nvidia_cuda_runtime_cu12-12.9.79": ("8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891", 3591604),
+    "nvidia_cudnn_cu12-9.28.1.4": ("3467aafa9b260e6adf5fbbfc0e21d180133305b42032aa1160be2d3142bb8b09", 696300805),
+    "nvidia_cufft_cu12-11.4.1.4": ("8e5bfaac795e93f80611f807d42844e8e27e340e0cde270dcb6c65386d795b80", 200067309),
+    "nvidia_curand_cu12-10.3.10.19": ("e8129e6ac40dc123bd948e33d3e11b4aa617d87a583fa2f21b3210e90c743cde", 68774847),
+    "nvidia_nvjitlink_cu12-12.9.86": ("cc6fcec260ca843c10e34c936921a1c426b351753587fdd638e8cff7b16bb9db", 35584936),
+}
+
+
+def test_manifest_pins_the_cuda_set_whenever_onnxruntime_gpu_is_pinned():
+    arts = REAL["tools"]["python"]["artifacts"]
+    ort = [a["file"] for a in arts if a["file"].startswith("onnxruntime")]
+    nv = {a["file"]: a for a in arts if a["file"].lower().startswith("nvidia")}
+    if any(f.startswith("onnxruntime_gpu-") for f in ort):
+        assert sorted(nv) == sorted(f"{k}-py3-none-win_amd64.whl" for k in CUDA_PINS)
+        for k, (digest, size) in CUDA_PINS.items():
+            a = nv[f"{k}-py3-none-win_amd64.whl"]
+            assert (a["sha256"], a["size"], a["wheel"]) == (digest, size, True)
+            assert a["url"].startswith("https://files.pythonhosted.org/") and a["url"].endswith(a["file"])
+    # the versions are exactly the index venv's (fixture read from J:\run\venv-index)
+    venv_nv = {d[:-len(".dist-info")] for d in _fixture_dist_infos() if d.startswith("nvidia_")}
+    assert venv_nv == set(CUDA_PINS)
+    # the generator refuses a GPU build without the exact set, and refuses an extra / wrong one
+    gen = _generator()
+    assert {f"{n}-{v}" for n, v in gen.CUDA_SET.items()} == set(CUDA_PINS)
+    wheels = sorted(a["file"] for a in arts if a.get("wheel"))
+    assert gen.check_wheels(wheels) is None
+    no_cuda = [w for w in wheels if not w.startswith("nvidia")]
+    assert "missing" in gen.check_wheels(no_cuda) and "nvidia_cudnn_cu12-9.28.1.4" in gen.check_wheels(no_cuda)
+    wrong = [w.replace("nvidia_cudnn_cu12-9.28.1.4", "nvidia_cudnn_cu12-9.1.0.70") for w in wheels]
+    assert "unexpected ['nvidia_cudnn_cu12-9.1.0.70" in gen.check_wheels(wrong)
+    cpu = [w.replace("onnxruntime_gpu-", "onnxruntime-") for w in wheels]
+    assert "expected exactly onnxruntime_gpu" in gen.check_wheels(cpu)
+
+
+def test_compare_venv_expects_full_parity_with_the_real_venv(tmp_path):
     env = dict(os.environ, PYTHONPATH=str(REPO / "scripts"))
     drive = tmp_path / "J"
     drive.mkdir()
@@ -550,10 +599,26 @@ def test_compare_venv_matches_the_real_venv_and_still_flags_a_cpu_build(tmp_path
     def cmp(venv):
         return subprocess.run([sys.executable, "-m", "prometheus_index.tools", "compare-venv", "--venv", str(venv),
                                "--drive", str(drive)], capture_output=True, text=True, env=env, timeout=120)
-    r = cmp(_fake_venv(tmp_path / "gpu", _fixture_dist_infos()))
+    fx = _fixture_dist_infos()
+    r = cmp(_fake_venv(tmp_path / "gpu", fx))
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "OK: full parity with the pinned wheels" in r.stdout
     assert re.search(r"onnxruntime\s+1\.23\.2 \(gpu\)\s+1\.23\.2 \(gpu\)\s*$", r.stdout, re.M)
-    assert "OK: same index-relevant packages" in r.stdout and "7 CUDA runtime wheel(s)" in r.stdout
-    cpu = [d.replace("onnxruntime_gpu-", "onnxruntime-") for d in _fixture_dist_infos() if not d.startswith("nvidia_")]
+    assert re.search(r"nvidia-cudnn-cu12\s+9\.28\.1\.4\s+9\.28\.1\.4\s*$", r.stdout, re.M)
+    # every pinned wheel is in the venv at the same version (full parity, not only index-relevant)
+    pinned = tools.identity_view(tools.pinned_packages(REAL))
+    venv = tools.identity_view(tools.venv_packages(tmp_path / "gpu"))
+    assert {k: venv.get(k) for k in pinned} == pinned
+    # a CPU build (no CUDA wheels) fails
+    cpu = [d.replace("onnxruntime_gpu-", "onnxruntime-") for d in fx if not d.startswith("nvidia_")]
     r = cmp(_fake_venv(tmp_path / "cpu", cpu))
     assert r.returncode == 1 and re.search(r"onnxruntime\s+1\.23\.2\s+1\.23\.2 \(gpu\)\s+<- differs \(affects", r.stdout)
+    assert re.search(r"nvidia-cudnn-cu12\s+-\s+9\.28\.1\.4\s+<- differs \(CUDA runtime", r.stdout)
+    # one CUDA wheel missing, or at another version, fails too (not index-relevant, still a difference)
+    r = cmp(_fake_venv(tmp_path / "less", [d for d in fx if not d.startswith("nvidia_cufft")]))
+    assert r.returncode == 1 and "1 package(s) differ (0 index-relevant)" in r.stdout
+    r = cmp(_fake_venv(tmp_path / "other", [d.replace("cudnn_cu12-9.28.1.4", "cudnn_cu12-9.1.0.70") for d in fx]))
+    assert r.returncode == 1 and re.search(r"nvidia-cudnn-cu12\s+9\.1\.0\.70\s+9\.28\.1\.4\s+<- differs", r.stdout)
+    # a non-CUDA, non-content wheel at another version also breaks parity
+    r = cmp(_fake_venv(tmp_path / "tqdm", [d.replace("tqdm-4.70.1", "tqdm-4.0.0") for d in fx]))
+    assert r.returncode == 1 and re.search(r"tqdm\s+4\.0\.0\s+4\.70\.1\s+<- differs$", r.stdout, re.M)

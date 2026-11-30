@@ -301,27 +301,28 @@ list.
 
 ### Install (Windows, e.g. POSEIDON)
 
-Preferred: `torch seed` (README "Setup / seeding a drive") installs the same Tesseract build,
-portable, into `<drive>\apps\tesseract` from the pinned installer (unpacked, never run), and the
-indexer uses it first. The manual route below is the fallback (the indexer warns when it uses it):
+**Use `torch seed`.** It installs the pinned Tesseract 5.4.0.20240606 (UB Mannheim build, with
+`eng.traineddata`) portable into `<drive>\apps\tesseract`, and pytesseract, pypdfium2 and Pillow
+into the drive's own Python (`<drive>\apps\python`), all offline from `<drive>\apps\_offline` and
+hash-checked (README "Setup / seeding a drive"; `torch tools fetch` fills that store once, with
+internet). The installer is unpacked with the drive's 7-Zip and never run; nothing goes into
+Program Files, PATH or the registry, and the indexer uses the drive's copy first. Check with
+`torch tools status -Verify` and `torch ocr --plan` (it prints the engine ID it would use).
 
-1. Tesseract 5.4.0 (UB Mannheim build, the upstream-recommended Windows binary):
-   `tesseract-ocr-w64-setup-5.4.0.20240606.exe` from
-   <https://github.com/UB-Mannheim/tesseract/releases/tag/v5.4.0.20240606>
-   (sha256 `c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9`).
-   * Install to the default `C:\Program Files\Tesseract-OCR`.
-   * English (`eng.traineddata`) and `osd` are included by default.
-   * Silent install: `tesseract-ocr-w64-setup-5.4.0.20240606.exe /S`.
-   * The indexer finds it there without PATH changes. Otherwise set `tesseract_cmd=` in
-     `config/index.conf` or `PROMETHEUS_TESSERACT`.
-2. Python packages, pinned, into the indexer venv:
-   `run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`
-   (pytesseract 0.3.13, pypdfium2 5.15.2, Pillow 12.3.0, and pytesseract's dependency
-   packaging 26.4, each pinned with the sha256 of every file PyPI publishes for it).
-3. Check: `scripts\index.ps1 ocr --plan` lists candidates. A missing binary or language file
-   makes `index ocr` exit 2 with the exact thing to install.
+**Fallback only (the indexer warns whenever it falls back to a system Tesseract).** If a drive
+cannot be seeded, a Tesseract from PATH or `C:\Program Files\Tesseract-OCR` still works, with a
+`WARNING: OCR uses tesseract from ...` line on `ocr` and `ocr --plan`; `tesseract_cmd=` in
+`config/index.conf` or `PROMETHEUS_TESSERACT` names one on purpose (no warning). A system-wide install
+needs an administrator: the same installer (`tesseract-ocr-w64-setup-5.4.0.20240606.exe`, sha256
+`c885fff6998e0608ba4bb8ab51436e1c6775c2bafc2559a19b423e18678b60c9`) run with `/S` installs to
+Program Files. Prefer `torch seed`; a different build stamps a different engine ID, so its OCR'd
+articles go stale when the drive's own Tesseract is seeded later. For a host still running from
+`run\venv-index`, the Python packages are
+`run\venv-index\Scripts\python.exe -m pip install --require-hashes -r scripts\prometheus_index\requirements-ocr.txt`.
+A missing binary or language file makes `index ocr` exit 2 with the exact thing to install.
 
-On Linux: `apt install tesseract-ocr tesseract-ocr-eng`, plus the same pip file.
+On Linux (development): `apt install tesseract-ocr tesseract-ocr-eng`, plus the same pip file
+(again with the PATH warning).
 
 ## Not done yet
 

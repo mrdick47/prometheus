@@ -108,7 +108,7 @@ def test_stop_file_and_refuse_second_start(drives):
 def test_torch_passthrough_and_clone_with_confirmation(drives):
     r = drives.ps("torch.ps1", "status")
     assert r.returncode == 0 and "alpha_en" in r.stdout
-    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "alpha_en", stdin="n\n")
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-NoTools", "alpha_en", stdin="n\n")
     assert r.returncode == 0 and "cancelled; nothing copied" in r.stdout and not on_i(drives, "alpha_en")
     r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "-NoTools", "alpha_en")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -376,7 +376,8 @@ def test_torch_seed_tools_and_clone_carries_the_tools(drives, monkeypatch, tmp_p
     monkeypatch.setenv("PROMETHEUS_TOOLS_MANIFEST", str(man))
     j, i = drives.j.root, drives.i.root
     r = drives.ps("torch.ps1", "clone", "-To", i, "-Yes", "alpha_en")
-    assert r.returncode != 0 and "tools carry exit" in r.stdout          # J has no tools store: said, not skipped
+    assert r.returncode == 1 and "refused before planning" in r.stdout   # J has no tools store: preflight refuses
+    assert not on_i(drives, "alpha_en")
     r = drives.ps("torch.ps1", "tools", "fetch")
     assert r.returncode == 0, r.stdout + r.stderr
     r = drives.ps("torch.ps1", "seed")
@@ -402,6 +403,25 @@ def test_torch_seed_tools_and_clone_carries_the_tools(drives, monkeypatch, tmp_p
     r = drives.ps("torch.ps1", "tools", "rollback", "kiwix-tools")
     assert r.returncode == 0 and json.loads((j / "apps/kiwix-tools/.torch-tool.json").read_text())["version"] == "3.8.1"
     assert drives.ps("torch.ps1", "tools", "bogus").returncode == 2
+
+
+def test_clone_refuses_in_preflight_without_a_tools_store(drives):
+    """CoS review: with no apps\\_offline store, `torch clone` (without -NoTools) refuses before
+    the plan, any copy or any verify; the chain's -SeedTarget refuses at step 0 the same way."""
+    before = sorted(str(p) for p in drives.i.root.rglob("*"))
+    r = drives.ps("torch.ps1", "clone", "-To", drives.i.root, "-Yes", "alpha_en")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "refused before planning" in r.stdout and "-NoTools" in r.stdout
+    assert "no complete tools store" in r.stdout + r.stderr
+    assert "copy" not in r.stdout.split("refused before planning")[0].lower().replace("carry --check", "")
+    assert "deep verify" not in r.stdout and "RUN" not in r.stdout
+    assert sorted(str(p) for p in drives.i.root.rglob("*")) == before        # nothing written on I:
+    assert not list((drives.j.root / "run" / "logs" / "index").glob("*-clone.log")) if (drives.j.root / "run" / "logs" / "index").is_dir() else True
+    r, st, log = drives.chain("seedpre", "-Update", "alpha_en", "-CloneTo", drives.i.root, "-ExpectCopy", "alpha_en",
+                              "-SeedTarget")
+    assert r.returncode == 1 and st["step"] == "0-jobs" and "-SeedTarget: no complete drive-tools store" in st["message"]
+    assert "RUN index update" not in log and "3-update" not in st["exit_codes"]
+    assert sorted(str(p) for p in drives.i.root.rglob("*")) == before
 
 
 def test_python_and_tool_resolution_is_drive_first():

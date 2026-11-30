@@ -383,3 +383,129 @@ def test_real_tesseract_probe_fingerprint():
     p = ocr.probe_tesseract(cmd)
     assert re.fullmatch(r"\d+(\.\d+)+", p["version"]) and "eng" in p["langs"] and len(p["traineddata"]["eng"]) == 64
     assert ocr.current_engine({}, None) == ocrid.engine_id(300, "eng", ocrid.fingerprint(p["version"], p["traineddata"]))
+
+
+# `tesseract --version` / `--list-langs` of the pinned UB Mannheim 5.4.0.20240606 build, verbatim
+# (tesseract.exe sha256 babb405f..., unpacked by torch seed, run under wine on 2026-11-30; CRLF).
+REAL_VERSION_OUTPUT = (
+    "tesseract v5.4.0.20240606\r\n leptonica-1.84.1\r\n  libgif 5.2.1 : libjpeg 8d (libjpeg-turbo 3.0.1) : "
+    "libpng 1.6.43 : libtiff 4.6.0 : zlib 1.3 : libwebp 1.4.0 : libopenjp2 2.5.2\r\n Found AVX512BW\r\n"
+    " Found AVX512F\r\n Found AVX512VNNI\r\n Found AVX2\r\n Found AVX\r\n Found FMA\r\n Found SSE4.1\r\n"
+    " Found libarchive 3.7.4 zlib/1.3.1 liblzma/5.6.1 bz2lib/1.0.8 liblz4/1.9.4 libzstd/1.5.6\r\n")
+REAL_LIST_LANGS = 'List of available languages in "{tessdata}/" (1):\r\neng\r\n'
+
+
+def test_run_and_manifest_stamp_the_same_engine_for_the_real_probe_format(tmp_path):
+    """CoS review: a real OCR run (probe of `tesseract --version`) and `tools update --plan`
+    (tools.pinned_engine from the manifest) must produce the SAME engine ID for the pinned
+    build, or every OCR'd article would look stale after an update plan."""
+    e = REAL["tools"]["tesseract"]
+    assert e["runtime_version"] == ocrid.parse_tesseract_version(REAL_VERSION_OUTPUT) == "5.4.0.20240606"
+    tessdata = tmp_path / "tessdata"
+    tessdata.mkdir()
+    (tessdata / "eng.traineddata").write_bytes(b"ENG")
+    (tmp_path / "version.txt").write_bytes(REAL_VERSION_OUTPUT.encode())
+    (tmp_path / "langs.txt").write_bytes(REAL_LIST_LANGS.format(tessdata=tessdata).encode())
+    fake = tmp_path / "tesseract"
+    fake.write_text(f"#!{sys.executable}\nimport sys\nf = 'version.txt' if sys.argv[1] == '--version' else 'langs.txt'\n"
+                    f"sys.stdout.buffer.write(open({str(tmp_path)!r} + '/' + f, 'rb').read())\n")
+    fake.chmod(0o755)
+    if os.name == "nt":
+        pytest.skip("shebang fake needs a POSIX host")
+    p = ocr.probe_tesseract(str(fake))
+    assert p["version"] == "5.4.0.20240606" and p["langs"] == ["eng"] and p["traineddata"]["eng"] == sha(b"ENG")
+    man = json.loads(json.dumps(REAL))
+    man["tools"]["tesseract"]["files"]["tessdata/eng.traineddata"] = sha(b"ENG")
+    run_id = ocrid.engine_id(300, "eng", ocrid.fingerprint(p["version"], p["traineddata"]))
+    assert tools.pinned_engine(man, 300, "eng") == run_id
+    # the release name is not what a run stamps for every build: runtime_version wins
+    man["tools"]["tesseract"]["version"] = "5.4.0-release-name"
+    assert tools.pinned_engine(man, 300, "eng") == run_id
+    assert ocrid.parse_tesseract_version("tesseract 5.3.4\n leptonica-1.82.0\n") == "5.3.4"   # Linux format
+    assert ocrid.parse_tesseract_version("no such program") is None
+
+
+def _seeded_with_prev(kit, tmp_path):
+    """J with tesseract 5.4 seeded, then updated to 5.5 (so apps/tesseract.prev = 5.4)."""
+    k, drive, man = kit
+    k.stock(drive)
+    assert run(drive, man, "seed").returncode == 0
+    k2 = Kit(tmp_path / "k2", tess_version="5.5.1.20260101")
+    k.man["tools"]["tesseract"] = k2.man["tools"]["tesseract"]
+    k2.stock(drive, only=["tesseract"])
+    return k, drive
+
+
+def test_rollback_restores_the_current_copy_when_the_prev_rename_fails(kit, tmp_path, monkeypatch):
+    """CoS review: a locked exe in .prev must not leave apps/tesseract missing."""
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    cur, prev = drive / "apps/tesseract", drive / "apps/tesseract.prev"
+    orig = tools._rename
+
+    def locked(a, b, tries=20):
+        if Path(a) == prev:
+            raise tools.ToolError(f"cannot rename {a} -> {b}: a program from it is running")
+        return orig(a, b, tries)
+    monkeypatch.setattr(tools, "_rename", locked)
+    with pytest.raises(tools.ToolError, match="rollback failed, nothing changed"):
+        tools.rollback(drive, k.man, "tesseract")
+    assert (cur / "tesseract.exe").read_bytes() == b"TESS 5.5.1.20260101"       # still there, unchanged
+    assert (prev / "tesseract.exe").read_bytes() == b"TESS 5.4.0.20240606"
+    assert not (drive / "apps/tesseract.rollback").exists()
+    assert tools.tool_state(drive, k.man, "tesseract", verify=True)["state"] == "ok"
+
+
+def test_rollback_reverts_when_the_previous_copy_does_not_verify(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    (drive / "apps/tesseract.prev/tesseract.exe").write_bytes(b"DAMAGED")      # .prev no longer matches its record
+    with pytest.raises(tools.ToolError, match="does not verify \\(modified\\); rollback reverted"):
+        tools.rollback(drive, k.man, "tesseract")
+    assert (drive / "apps/tesseract/tesseract.exe").read_bytes() == b"TESS 5.5.1.20260101"
+    assert (drive / "apps/tesseract.prev/tesseract.exe").read_bytes() == b"DAMAGED"
+    assert not (drive / "apps/tesseract.rollback").exists()
+
+
+def test_update_auto_reverts_when_the_swapped_copy_fails_its_digest_check(kit, tmp_path, monkeypatch):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    orig = tools.swap_in
+
+    def swap_then_damage(drive_, man_, tool, staged):
+        orig(drive_, man_, tool, staged)
+        (tools.tool_dir(drive_, man_["tools"][tool]) / "tesseract.exe").write_bytes(b"BITROT")
+    monkeypatch.setattr(tools, "swap_in", swap_then_damage)
+    with pytest.raises(tools.ToolError, match="does not verify \\(modified\\); reverted to the previous copy"):
+        tools.update(drive, k.man, ["tesseract"], "apply", True, True)
+    assert (drive / "apps/tesseract/tesseract.exe").read_bytes() == b"TESS 5.4.0.20240606"
+    assert json.loads((drive / "apps/tesseract/.torch-tool.json").read_text())["version"] == "5.4.0.20240606"
+    assert not (drive / "apps/tesseract.failed").exists()
+    st = tools.tool_state(drive, k.man, "tesseract", verify=True)
+    assert st["state"] == "update" and st["installed"] == "5.4.0.20240606"         # the old pin, intact
+    # and with no copy before the swap (first install), a failed check leaves nothing half-installed
+    shutil.rmtree(drive / "apps/tesseract")
+    with pytest.raises(tools.ToolError, match="reverted"):
+        tools.update(drive, k.man, ["tesseract"], "apply", True, True)
+    assert not (drive / "apps/tesseract").exists()
+
+
+def test_current_engine_and_ocr_plan_warn_about_a_path_tesseract(tmp_path, monkeypatch, capsys):
+    """CoS review: not only a real run - the engine lookup and `ocr --plan` say so too."""
+    fake = tmp_path / "tesseract"
+    fake.write_text(f"#!{sys.executable}\nprint('tesseract 5.3.4')\n")
+    fake.chmod(0o755)
+    monkeypatch.delenv("PROMETHEUS_TESSERACT", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: str(fake))
+    monkeypatch.setattr(ocr, "_WARNED", set())
+    ocr.current_engine({}, tmp_path / "nodrive")
+    err = capsys.readouterr().err
+    assert f"WARNING: OCR uses tesseract from PATH ({fake})" in err and "torch seed" in err
+    ocr.current_engine({}, tmp_path / "nodrive")
+    assert capsys.readouterr().err == ""                          # once per process and binary
+    monkeypatch.setattr(ocr, "_WARNED", set())
+    ocr.current_engine({"tesseract_cmd": str(fake)}, tmp_path / "nodrive")
+    assert "WARNING" not in capsys.readouterr().err               # named on purpose: no warning
+    # ocr --plan goes through current_engine for each drive
+    from prometheus_index import cli
+    import inspect
+    assert "current_engine(settings, s.drive)" in inspect.getsource(cli.ocr_plan)

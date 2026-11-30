@@ -276,6 +276,12 @@ class IndexStore:
             return {}
         return dict(self.db.execute("SELECT path, hash FROM ocr_text"))
 
+    def ocr_done_engines(self) -> dict:
+        """{path: (hash, engine)} of OCR'd articles."""
+        if not self.has_ocr_table():
+            return {}
+        return {p: (h, e) for p, h, e in self.db.execute("SELECT path, hash, engine FROM ocr_text")}
+
     def low_text_articles(self, min_bytes: int) -> list[tuple[int, str, str, int]]:
         """[(id, path, hash, nrows)] of articles whose stored text is shorter than min_bytes:
         no chunks, or one chunk ending before min_bytes. OCR candidates once filtered to PDFs."""

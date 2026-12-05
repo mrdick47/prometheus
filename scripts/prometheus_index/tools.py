@@ -227,7 +227,9 @@ def missing_artifacts(drive: Path, man: dict, tools: list[str]) -> list[tuple[st
 
 def _download_once(url: str, part: Path, timeout: int) -> None:
     """Stream ``url`` into ``part``. Network failures propagate (and are retried by ``download``);
-    a failure writing the local file is ``LocalWriteError`` and is not retried."""
+    a failure writing the local file is ``LocalWriteError`` and is not retried. After the write
+    loop the ``.part`` file is flushed and fsync'd (same as ``fetch_model``), also under
+    ``LocalWriteError``."""
     req = urllib.request.Request(safe_url(url), headers={"User-Agent": "prometheus-torch-tools/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         try:
@@ -243,6 +245,11 @@ def _download_once(url: str, part: Path, timeout: int) -> None:
                     f.write(b)
                 except OSError as e:
                     raise LocalWriteError(f"cannot write {part}: {e}") from e
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError as e:
+                raise LocalWriteError(f"cannot write {part}: {e}") from e
 
 
 def _permanent(e: BaseException) -> bool:
@@ -551,10 +558,12 @@ def _slot_for(drive: Path, man: dict, tool: str) -> Path:
 
 
 def _commit_swap(drive: Path, man: dict, tool: str) -> None:
-    """Verify succeeded: the older slot copy in <slot>.old can go."""
-    aside = _aside(_slot_for(drive, man, tool))
-    if aside.exists():
-        shutil.rmtree(aside, ignore_errors=True)
+    """Verify succeeded: leftover <slot>.old copies on both slots can go."""
+    e = man["tools"][tool]
+    for slot in (prev_dir(drive, e), damaged_dir(drive, e)):
+        aside = _aside(slot)
+        if aside.exists():
+            shutil.rmtree(aside, ignore_errors=True)
 
 
 def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
@@ -573,6 +582,11 @@ def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
     had = dest.exists()
     if not had:
         _STASHED[dest] = "prev"
+        # dest is missing, so the non-early path (which recovers leftovers) is skipped.
+        # If only <slot>.old remains, put it back on the slot; otherwise a later
+        # successful verify would have _commit_swap delete the only previous copy.
+        _recover_aside(prev, dest_verified=False)
+        _recover_aside(dmg, dest_verified=False)
         _rename(staged, dest)
         return
     st = tool_state(drive, man, tool, verify=True)["state"]

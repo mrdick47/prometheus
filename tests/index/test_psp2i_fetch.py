@@ -484,3 +484,31 @@ def test_fetch_model_does_not_retry_a_full_disk_on_open_or_write(model, monkeypa
         ops.fetch_model(tmp_path, "m", log=lambda *a: None)
     assert hits.count("open") == 1 and len(urls) == 1
     assert not list((tmp_path / "models/embed/m").glob("*.part"))
+
+
+def test_download_flushes_and_fsyncs_the_part_file(tmp_path, monkeypatch):
+    """_download_once must flush+fsync the .part file after the write loop, like fetch_model."""
+    seen = []
+    real = os.fsync
+
+    def spy(fd):
+        seen.append(fd)
+        return real(fd)
+    monkeypatch.setattr(tools.os, "fsync", spy)
+    monkeypatch.setattr(tools.urllib.request, "urlopen", lambda req, timeout=None: Resp(b"payload"))
+    tools.download("https://h/a.bin", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert seen, "os.fsync was not called on the .part file"
+    assert (tmp_path / "a.bin").read_bytes() == b"payload" and not list(tmp_path.glob("*.part"))
+
+
+def test_download_does_not_retry_a_failed_fsync(tmp_path, monkeypatch):
+    monkeypatch.setattr(tools.urllib.request, "urlopen", lambda req, timeout=None: Resp(b"payload"))
+
+    def boom(fd):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(tools.os, "fsync", boom)
+    nap = NoSleep()
+    with pytest.raises(tools.ToolError, match="not retried"):
+        tools.download("https://h/a.bin", tmp_path / "a.bin", art(), sleep=nap)
+    assert nap.calls == []
+    assert not (tmp_path / "a.bin").exists() and not list(tmp_path.glob("*.part"))

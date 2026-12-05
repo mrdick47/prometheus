@@ -34,6 +34,7 @@ from pathlib import Path
 
 from . import ops
 from .config import discover_sources, drives_from, find_root, load_settings
+from .fsutil import safe_streams
 from .embed import load_embedder
 
 PROMPT = ("You answer questions using only the numbered excerpts from an offline library. "
@@ -205,6 +206,7 @@ def is_loopback(host: str) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()
     p = argparse.ArgumentParser(prog="prometheus_index.rag", description=__doc__.splitlines()[0])
     p.add_argument("--host", default="127.0.0.1",
                    help="loopback only (127.0.0.1, ::1, localhost); anything else is refused")

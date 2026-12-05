@@ -5,7 +5,10 @@ Ctrl+C works on Windows, and paths past the 260-character limit are caught befor
 No network: downloads are faked; Kit artifacts live in a file:// store."""
 import io
 import json
+import os
+import socket
 import time
+import http.client
 import urllib.error
 from pathlib import Path
 
@@ -134,6 +137,7 @@ def test_fetch_removes_stale_partials_first(kit):
     stale = drive / "apps/_offline/kiwix-tools/kiwix.zip.part"
     stale.parent.mkdir(parents=True)
     stale.write_bytes(b"half a zip")
+    os.utime(stale, (time.time() - 120, time.time() - 120))   # older than PART_BUSY_SEC
     r = run(drive, man, "fetch")
     assert r.returncode == 0 and "removed 1 partial download" in r.stdout
     assert not stale.exists()
@@ -303,3 +307,180 @@ def test_fetch_model_rejects_a_wrong_checksum_and_keeps_nothing(model, monkeypat
         ops.fetch_model(tmp_path, "m", log=lambda *a: None)
     d = tmp_path / "models/embed/m"
     assert not (d / "model.onnx").exists() and not list(d.glob("*.part"))
+
+
+# -- follow-up nits (CoS review of #23 / #25, BAC-269) -----------------------------------
+def test_incomplete_read_is_retried_then_succeeds(tmp_path, monkeypatch):
+    n = []
+    def once(url, part, t):
+        n.append(1)
+        if len(n) < 2:
+            raise http.client.IncompleteRead(b"half")
+        part.write_bytes(b"payload")
+    monkeypatch.setattr(tools, "_download_once", once)
+    tools.download("https://h/a", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert len(n) == 2 and (tmp_path / "a.bin").read_bytes() == b"payload"
+
+
+def test_a_local_write_error_is_not_retried(tmp_path, monkeypatch):
+    n = []
+    def once(url, part, t):
+        n.append(1)
+        part.write_bytes(b"half")
+        raise tools.LocalWriteError(f"cannot write {part}: [Errno 28] No space left on device")
+    monkeypatch.setattr(tools, "_download_once", once)
+    with pytest.raises(tools.ToolError, match="not retried"):
+        tools.download("https://h/a", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert len(n) == 1
+    assert not (tmp_path / "a.bin").exists() and not list(tmp_path.glob("*.part"))
+
+
+def test_clear_partials_skips_an_in_flight_part_and_removes_a_stale_one(tmp_path):
+    root = tmp_path / "apps/_offline/t"
+    root.mkdir(parents=True)
+    fresh, stale = root / "live.bin.part", root / "old.bin.part"
+    fresh.write_bytes(b"live")
+    stale.write_bytes(b"old")
+    now = 1_700_000_000.0
+    os.utime(fresh, (now - 10, now - 10))
+    os.utime(stale, (now - 120, now - 120))
+    n = tools.clear_partials(tmp_path, now=now)
+    assert n == 1 and fresh.exists() and not stale.exists()
+    assert tools.PART_BUSY_SEC == 60
+
+
+def test_fetch_model_retries_incomplete_read(model, monkeypatch, tmp_path):
+    spec, onnx, tok = model
+    def flaky(u, n):
+        if n == 1:
+            raise http.client.IncompleteRead(b"half")
+        return Resp(onnx if u.endswith("model.onnx") else tok)
+    fake_urlopen(monkeypatch, flaky)
+    ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    assert (tmp_path / "models/embed/m/model.onnx").read_bytes() == onnx
+    assert not list((tmp_path / "models/embed/m").glob("*.part"))
+
+
+def test_fetch_model_does_not_retry_a_full_disk(model, monkeypatch, tmp_path):
+    import builtins
+    spec, onnx, tok = model
+    fake_urlopen(monkeypatch, lambda u, n: Resp(onnx if u.endswith("model.onnx") else tok))
+    real = builtins.open
+    hits = []
+    def limited(path, mode="r", *a, **k):
+        if str(path).endswith(".part") and "w" in str(mode):
+            hits.append(str(path))
+            raise OSError(28, "No space left on device")
+        return real(path, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", limited)
+    with pytest.raises(RuntimeError, match="not retried"):
+        ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    assert len(hits) == 1
+    assert not list((tmp_path / "models/embed/m").glob("*.part"))
+
+
+def test_tools_rag_deployguard_and_metacheck_mains_call_safe_streams():
+    import inspect
+    from prometheus_index import deployguard, metacheck, rag
+    for mod in (tools, rag, deployguard, metacheck):
+        lines = [ln.strip() for ln in inspect.getsource(mod.main).splitlines()
+                 if ln.strip() and not ln.strip().startswith("#") and not ln.strip().startswith('"""')]
+        assert lines[0].startswith("def main"), mod.__name__
+        assert lines[1] == "safe_streams()", f"{mod.__name__}.main must call safe_streams() first, got {lines[1:4]}"
+
+
+# -- CoS round 2 on #27: a network error mid-read is NOT a local write error ---------------
+class ResetMidRead(io.BytesIO):
+    """A response that delivers part of the body, then the connection dies."""
+    def __init__(self, data, exc):
+        super().__init__(data)
+        self._exc, self._sent = exc, False
+
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+    def read(self, n=-1):
+        if not self._sent:
+            self._sent = True
+            return b"half"
+        raise self._exc
+
+
+MID_READ_ERRORS = [ConnectionResetError("connection reset by peer"), socket.timeout("timed out"),
+                   TimeoutError("timed out"), http.client.IncompleteRead(b"half")]
+
+
+@pytest.mark.parametrize("exc", MID_READ_ERRORS, ids=lambda e: type(e).__name__)
+def test_download_retries_a_network_error_in_the_middle_of_the_body(tmp_path, monkeypatch, exc):
+    calls = []
+    def fake(req, timeout=None):
+        calls.append(1)
+        return ResetMidRead(b"payload", exc) if len(calls) == 1 else Resp(b"payload")
+    monkeypatch.setattr(tools.urllib.request, "urlopen", fake)
+    nap = NoSleep()
+    tools.download("https://h/a.bin", tmp_path / "a.bin", art(), sleep=nap)
+    assert len(calls) == 2 and nap.calls == [5]                 # retried once, with the normal backoff
+    assert (tmp_path / "a.bin").read_bytes() == b"payload" and not list(tmp_path.glob("*.part"))
+
+
+def _full_disk(monkeypatch, fail_on):
+    """open() of a .part file in 'wb' works, but the first write (fail_on='write') or the open
+    itself (fail_on='open') hits ENOSPC."""
+    import builtins
+    real = builtins.open
+    hits = []
+
+    class Full:
+        def __init__(self, f): self._f = f
+        def __enter__(self): return self
+        def __exit__(self, *a): self._f.close(); return False
+        def write(self, b): hits.append("write"); raise OSError(28, "No space left on device")
+        def flush(self): self._f.flush()
+        def fileno(self): return self._f.fileno()
+
+    def fake_open(path, mode="r", *a, **k):
+        if str(path).endswith(".part") and "w" in str(mode):
+            hits.append("open")
+            if fail_on == "open":
+                raise OSError(28, "No space left on device")
+            return Full(real(path, mode, *a, **k))
+        return real(path, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", fake_open)
+    return hits
+
+
+@pytest.mark.parametrize("fail_on", ["open", "write"])
+def test_download_does_not_retry_a_full_disk(tmp_path, monkeypatch, fail_on):
+    monkeypatch.setattr(tools.urllib.request, "urlopen", lambda req, timeout=None: Resp(b"payload"))
+    hits = _full_disk(monkeypatch, fail_on)
+    with pytest.raises(tools.ToolError, match="not retried"):
+        tools.download("https://h/a.bin", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert hits.count("open") == 1                               # one attempt only
+    assert not (tmp_path / "a.bin").exists() and not list(tmp_path.glob("*.part"))
+
+
+@pytest.mark.parametrize("exc", MID_READ_ERRORS, ids=lambda e: type(e).__name__)
+def test_fetch_model_retries_a_network_error_in_the_middle_of_the_body(model, monkeypatch, tmp_path, exc):
+    spec, onnx, tok = model
+    n = []
+    def flaky(u, k):
+        n.append(1)
+        if len(n) == 1:
+            return ResetMidRead(onnx, exc)
+        return Resp(onnx if u.endswith("model.onnx") else tok)
+    fake_urlopen(monkeypatch, flaky)
+    ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    d = tmp_path / "models/embed/m"
+    assert (d / "model.onnx").read_bytes() == onnx and not list(d.glob("*.part"))
+    assert len(n) == 3                                           # one retry for model.onnx + tokenizer.json
+
+
+@pytest.mark.parametrize("fail_on", ["open", "write"])
+def test_fetch_model_does_not_retry_a_full_disk_on_open_or_write(model, monkeypatch, tmp_path, fail_on):
+    spec, onnx, tok = model
+    urls = fake_urlopen(monkeypatch, lambda u, n: Resp(onnx if u.endswith("model.onnx") else tok))
+    hits = _full_disk(monkeypatch, fail_on)
+    with pytest.raises(RuntimeError, match="not retried"):
+        ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    assert hits.count("open") == 1 and len(urls) == 1
+    assert not list((tmp_path / "models/embed/m").glob("*.part"))

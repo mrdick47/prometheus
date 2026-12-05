@@ -51,6 +51,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+from .fsutil import safe_streams
 from .lockfile import hostname, pid_alive
 from .ocrid import DEFAULT_DPI, DEFAULT_LANG, engine_id, fingerprint
 
@@ -63,6 +64,10 @@ class ToolError(RuntimeError):
     pass
 
 
+class LocalWriteError(ToolError):
+    """A write to the local ``.part`` file failed (disk full, permission). Not retried."""
+
+
 # Network policy (psp2i lessons 1, 4, 5, 7): short socket timeouts so Ctrl+C is never stuck behind
 # one long blocking read, a bounded number of tries per artifact, and "gone" answers are final.
 NET_TIMEOUT = 20                    # seconds per socket operation (was 120)
@@ -70,6 +75,7 @@ FETCH_TRIES = 4                     # per artifact; backoff 5, 10, 20 s between 
 PERMANENT_HTTP = {400, 401, 403, 404, 405, 410, 451}   # retrying these never helps
 PATH_LIMIT = 259                    # longest Windows path without \\?\ (MAX_PATH 260 incl. the NUL)
 PATH_WARN = 230
+PART_BUSY_SEC = 60                  # clear_partials leaves a .part newer than this (a live download)
 
 
 def log(msg: str) -> None:
@@ -220,9 +226,23 @@ def missing_artifacts(drive: Path, man: dict, tools: list[str]) -> list[tuple[st
 
 
 def _download_once(url: str, part: Path, timeout: int) -> None:
+    """Stream ``url`` into ``part``. Network failures propagate (and are retried by ``download``);
+    a failure writing the local file is ``LocalWriteError`` and is not retried."""
     req = urllib.request.Request(safe_url(url), headers={"User-Agent": "prometheus-torch-tools/1"})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
-        shutil.copyfileobj(r, f, 1 << 20)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        try:
+            f = open(part, "wb")
+        except OSError as e:
+            raise LocalWriteError(f"cannot write {part}: {e}") from e
+        with f:
+            while True:
+                b = r.read(1 << 20)         # a network error here must stay retryable (not LocalWriteError)
+                if not b:
+                    break
+                try:
+                    f.write(b)
+                except OSError as e:
+                    raise LocalWriteError(f"cannot write {part}: {e}") from e
 
 
 def _permanent(e: BaseException) -> bool:
@@ -244,6 +264,9 @@ def download(url: str, dest: Path, a: dict, timeout: int = NET_TIMEOUT, tries: i
             try:
                 _download_once(url, part, timeout)
                 break
+            except LocalWriteError as e:
+                part.unlink(missing_ok=True)
+                raise ToolError(f"{a['file']}: {e}; not retried (a local write failed, e.g. the disk is full)") from None
             except (urllib.error.URLError, OSError, http.client.HTTPException, socket.timeout) as e:
                 part.unlink(missing_ok=True)
                 if _permanent(e):
@@ -279,12 +302,19 @@ def preflight(todo: list, timeout: int = 10) -> None:
                             f"connection, or carry the _offline folder from a seeded drive (torch tools carry)") from None
 
 
-def clear_partials(drive: Path) -> int:
-    """Delete *.part files an earlier interrupted fetch/carry left in apps/_offline."""
+def clear_partials(drive: Path, now: float | None = None, busy_sec: int = PART_BUSY_SEC) -> int:
+    """Delete leftover ``*.part`` files in ``apps/_offline`` from an interrupted fetch or carry.
+
+    A file whose mtime is less than ``busy_sec`` seconds ago (default 60) is left alone: a
+    concurrent ``torch clone`` (carry writes ``.part`` here) or a second fetch may still be
+    writing it. A locked file is also skipped (``unlink`` raises OSError)."""
     n = 0
     root = offline_dir(drive)
+    cutoff = (time.time() if now is None else now) - busy_sec
     for p in root.rglob("*.part") if root.is_dir() else []:
         try:
+            if p.stat().st_mtime > cutoff:
+                continue
             p.unlink()
             n += 1
         except OSError:
@@ -1086,6 +1116,7 @@ def drive_root(s: str | None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()
     ap = argparse.ArgumentParser(prog="tools", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", choices=["fetch", "seed", "status", "update", "rollback", "carry", "compare-venv",
                                     "resolve", "plan-json"])

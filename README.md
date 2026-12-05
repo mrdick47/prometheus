@@ -141,8 +141,11 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
   on a 404/403/410 (a gone URL is never retried). An artifact it gives up on is named at the end
   and the others are kept; run `fetch` again to retry only the missing ones. A download goes to
   `<file>.part` and is renamed only after the size and sha256 match; stale `.part` files from an
-  interrupted run are deleted at the start of the next `fetch`. The models download
-  (`torch fetch-model`) follows the same rules and no longer trusts a `tokenizer.json` that does
+  interrupted run are deleted at the start of the next `fetch`, except a `.part` still being
+  written (mtime within the last 60 seconds), so a concurrent `torch clone` or a second fetch
+  keeps its in-flight file. A local write error (disk full, a permission on the `.part`) is not
+  retried. The models download (`torch fetch-model`) follows the same rules, including retrying
+  an incomplete HTTP body (`IncompleteRead`), and no longer trusts a `tokenizer.json` that does
   not parse.
 * **"Installed" means the files are there:** besides the record file, `seed`, `update` and
   `tools status` check that the exe and every pinned file exist at the size recorded at install

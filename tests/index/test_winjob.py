@@ -145,7 +145,7 @@ function Stop-FromPidFile([string]$Name, [string]$File, [string[]]$Image = @()) 
     }}
     Stop-ProcessTree $procId
 }}
-$dir = Join-Path ([IO.Path]::GetTempPath()) "prom-stale-pid"
+$dir = Join-Path ([IO.Path]::GetTempPath()) ("prometheus-stale-pid-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $dir | Out-Null
 $pidFile = Join-Path $dir 'kiwix-serve.pid'
 $p = Start-Process -FilePath sleep -ArgumentList 60 -PassThru
@@ -189,9 +189,6 @@ def test_process_tree_and_windows_checks_parse_on_pwsh():
         REPO / "scripts/torch.ps1",
         REPO / "scripts/lib/prometheus.ps1",
     ]
-    kit = Path("/workspace/prometheus-review/review-r2/cos-r3-job-object-windows-checks.ps1")
-    if kit.is_file():
-        files.append(kit)
     for f in files:
         r = _pwsh(
             "$e = $null; $t = $null; "
@@ -201,3 +198,58 @@ def test_process_tree_and_windows_checks_parse_on_pwsh():
         )
         assert r.returncode == 0, f.name + r.stderr
         assert "PARSE_OK" in r.stdout, f.name + r.stdout + r.stderr
+
+
+def test_extended_limit_information_is_144_bytes_on_x64():
+    """Windows x64 ABI: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes. DWORD fields
+    must be c_uint32 so this is true on Linux LP64 too (wintypes.DWORD is 8 bytes there)."""
+    import ctypes
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        pytest.skip("x64 only")
+    _, ext = winjob._structs()
+    assert ctypes.sizeof(ext) == 144
+
+
+@pytest.mark.skipif(not PWSH, reason="PowerShell (pwsh) not installed")
+def test_rag_pid_accepts_drive_python_and_rag_command_line_and_skips_unreadable():
+    """Confirm-PidImage for RAG: drive apps/python/python.exe, or a command line containing
+    prometheus_index.rag. If path and command line cannot be read, skip (do not kill)."""
+    r = _pwsh(f"""
+$ErrorActionPreference = 'Stop'
+. '{LIBP}'
+$root = Join-Path ([IO.Path]::GetTempPath()) ("prometheus-stale-pid-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force (Join-Path $root 'apps/python') | Out-Null
+$drivePy = Join-Path $root 'apps/python/python.exe'
+Set-Content -LiteralPath $drivePy -Value 'fake'
+$p = Start-Process -FilePath sleep -ArgumentList 60 -PassThru
+try {{
+  function Get-PidCommandInfo([int]$ProcId) {{
+    return @{{ Path = $drivePy; CommandLine = '' }}
+  }}
+  $drive = Confirm-PidImage -ProcId $p.Id -Name 'RAG' -Root $root
+
+  function Get-PidCommandInfo([int]$ProcId) {{
+    return @{{ Path = '/usr/bin/python3'; CommandLine = 'python -m prometheus_index.rag --host 127.0.0.1' }}
+  }}
+  $cmd = Confirm-PidImage -ProcId $p.Id -Name 'RAG' -Root $root
+
+  function Get-PidCommandInfo([int]$ProcId) {{ return $null }}
+  $unread = Confirm-PidImage -ProcId $p.Id -Name 'RAG' -Root $root
+
+  function Get-PidCommandInfo([int]$ProcId) {{
+    return @{{ Path = '/usr/bin/python3'; CommandLine = 'python -m http.server' }}
+  }}
+  $other = Confirm-PidImage -ProcId $p.Id -Name 'RAG' -Root $root
+
+  $alive = [bool](Get-Process -Id $p.Id -ErrorAction SilentlyContinue)
+  "drive=$drive cmd=$cmd unread=$unread other=$other alive=$alive"
+}} finally {{
+  Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+}}
+""")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = [ln for ln in r.stdout.splitlines() if ln.startswith("drive=")]
+    assert line and line[0] == "drive=True cmd=True unread=False other=False alive=True", r.stdout + r.stderr
+    assert "cannot read image path or command line" in (r.stderr + r.stdout)
+    assert "not the drive python or prometheus_index.rag" in (r.stderr + r.stdout)

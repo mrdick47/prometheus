@@ -370,32 +370,66 @@ MODEL_FILES = {
 }
 
 
+def _model_file_ok(target: Path, want: str | None, name: str | None = None) -> bool:
+    """A model file counts as present only when it is the real thing: the pinned sha256, or for
+    a file with no pin, a non-empty file that parses (tokenizer.json is JSON). Existence alone
+    is not proof: Windows can leave a short or zero-length file behind a crash."""
+    if not target.is_file():
+        return False
+    if want:
+        return _sha(target) == want
+    try:
+        if Path(name or target.name).suffix == ".json":
+            return isinstance(json.loads(target.read_bytes().decode("utf-8")), dict)
+        return target.stat().st_size > 0
+    except (OSError, ValueError):
+        return False
+
+
 def fetch_model(drive: Path, name: str, log=print) -> Path:
+    import os
+
+    from .tools import NET_TIMEOUT, FETCH_TRIES, _permanent, nap, safe_url
+
     spec = MODEL_FILES[name]
     dest = drive / "models" / "embed" / name
     dest.mkdir(parents=True, exist_ok=True)
     for local, remote in spec["files"].items():
         target = dest / local
         want = spec["sha256"].get(local)
-        if target.is_file() and (not want or _sha(target) == want):
+        if _model_file_ok(target, want):
             log(f"have {target}")
             continue
         tmp = dest / (local + ".part")
+        tmp.unlink(missing_ok=True)         # never resume or trust a partial from an earlier run
         log(f"downloading {remote}")
-        with urllib.request.urlopen(spec["base"] + remote) as r, open(tmp, "wb") as f:
-            while True:
-                b = r.read(1 << 20)
-                if not b:
+        try:
+            for n in range(1, FETCH_TRIES + 1):
+                try:
+                    # short socket timeout: a stalled read must not outlast Ctrl+C on Windows
+                    with urllib.request.urlopen(safe_url(spec["base"] + remote), timeout=NET_TIMEOUT) as r, \
+                            open(tmp, "wb") as f:
+                        while True:
+                            b = r.read(1 << 20)
+                            if not b:
+                                break
+                            f.write(b)
+                        f.flush()
+                        os.fsync(f.fileno())
                     break
-                f.write(b)
-            f.flush()
-            import os
-            os.fsync(f.fileno())
-        if want and _sha(tmp) != want:
-            tmp.unlink()
-            raise RuntimeError(f"checksum mismatch for {local}")
-        import os
-        os.replace(tmp, target)
+                except OSError as e:        # URLError, HTTPError, timeouts, resets
+                    tmp.unlink(missing_ok=True)
+                    if _permanent(e) or n == FETCH_TRIES:
+                        raise RuntimeError(f"cannot download {remote}: {e}"
+                                           + ("" if _permanent(e) else f" (after {n} tries)")) from None
+                    nap(5 * 2 ** (n - 1))
+            if want and _sha(tmp) != want:
+                raise RuntimeError(f"checksum mismatch for {local}")
+            if not want and not _model_file_ok(tmp, want, local):
+                raise RuntimeError(f"{local} did not download completely")
+            os.replace(tmp, target)
+        finally:
+            tmp.unlink(missing_ok=True)
     atomic_write_bytes(dest / "embed.json", json.dumps(spec["embed"], indent=1).encode())
     return dest
 

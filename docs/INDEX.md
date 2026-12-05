@@ -272,6 +272,11 @@ scripts/index pause|resume|cancel armypubs_en_all
     page file is written**, so a resume retries it and the article is left unfinished (counted in
     `errors`). A second timeout on the same page accepts it as blank, the article is finished and
     reported `partial` (`partial_articles`, and `partial_pages` in its cache file).
+    An article whose every page times out twice finishes on that second run (blank, partial); the
+    accepted blanks are not counted as "every page failed". A page counts as blank only while its
+    text is empty. `ocr_partial_exit` (default 1) decides the exit code of a run whose only problem
+    is such partial articles: 1 (current) or 0 (errors always exit 1). The first Ctrl+C prints
+    `stopping after this page; Ctrl+C again to stop now`.
   * The page texts are joined, normalised and chunked like any other text and embedded.
   * Only the OCR'd articles get new rows; nothing else is touched.
 * **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng-t<version>-d<hash>`:

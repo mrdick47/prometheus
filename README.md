@@ -406,7 +406,9 @@ Settings in `config\index.conf`: `ocr_dpi=300`, `ocr_lang=eng`, `ocr_workers=0` 
 `defer_ocr=`. A page that times out is a page error and a warning with the path and page number,
 but no blank page is cached, so `torch ocr` again retries it and the article stays unfinished; a
 page that times out a second time is accepted blank and the article is reported `partial`
-(`partial_pages` in its cache file). Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
+(`partial_pages` in its cache file); `ocr_partial_exit=0` makes a run whose only problem is
+partial articles exit 0 instead of 1 (default `1`; unfinished articles always exit 1). The first
+Ctrl+C prints `stopping after this page; Ctrl+C again to stop now`. Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
 book pages are slower. Details: [docs/INDEX.md](docs/INDEX.md#ocr-for-scanned-pdfs-bac-258).
 
 ## Kiwix web server (browse the library)

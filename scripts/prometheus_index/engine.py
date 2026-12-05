@@ -5,6 +5,7 @@ import hashlib
 import os
 import shutil
 import signal
+import sys
 import time
 from pathlib import Path
 
@@ -134,10 +135,11 @@ class Stopper:
     write is atomic, so this is safe). Without that, a run stuck outside a checkpoint (a hung
     Tesseract, a stalled read) could not be stopped from the keyboard on Windows."""
 
-    def __init__(self):
+    def __init__(self, first_msg: str | None = None):
         self.flag = False
         self._old = {}
         self._hits = 0
+        self.first_msg = first_msg      # told to the operator on the first signal (stderr)
 
     def _signals(self):
         out = [signal.SIGINT, signal.SIGTERM]
@@ -162,6 +164,11 @@ class Stopper:
     def _h(self, *_a):
         self._hits += 1
         self.flag = True
+        if self._hits == 1 and self.first_msg:
+            try:
+                print(self.first_msg, file=sys.stderr, flush=True)
+            except (OSError, ValueError, UnicodeError):
+                pass
         if self._hits > 1:
             self.restore()
             raise KeyboardInterrupt

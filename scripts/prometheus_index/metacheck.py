@@ -12,6 +12,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .fsutil import safe_streams
+
 
 def check(drive: str | Path, sources: list[str]) -> dict:
     out = {}
@@ -56,6 +58,7 @@ def clean(info: dict, allowed_errors: int = 0) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) < 2:
         print("usage: python -m prometheus_index.metacheck <drive> <source>...", file=sys.stderr)

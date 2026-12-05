@@ -143,8 +143,11 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
   on a 404/403/410 (a gone URL is never retried). An artifact it gives up on is named at the end
   and the others are kept; run `fetch` again to retry only the missing ones. A download goes to
   `<file>.part` and is renamed only after the size and sha256 match; stale `.part` files from an
-  interrupted run are deleted at the start of the next `fetch`. The models download
-  (`torch fetch-model`) follows the same rules and no longer trusts a `tokenizer.json` that does
+  interrupted run are deleted at the start of the next `fetch`, except a `.part` still being
+  written (mtime within the last 60 seconds), so a concurrent `torch clone` or a second fetch
+  keeps its in-flight file. A local write error (disk full, a permission on the `.part`) is not
+  retried. The models download (`torch fetch-model`) follows the same rules, including retrying
+  an incomplete HTTP body (`IncompleteRead`), and no longer trusts a `tokenizer.json` that does
   not parse.
 * **"Installed" means the files are there:** besides the record file, `seed`, `update` and
   `tools status` check that the exe and every pinned file exist at the size recorded at install
@@ -408,7 +411,9 @@ Settings in `config\index.conf`: `ocr_dpi=300`, `ocr_lang=eng`, `ocr_workers=0` 
 `defer_ocr=`. A page that times out is a page error and a warning with the path and page number,
 but no blank page is cached, so `torch ocr` again retries it and the article stays unfinished; a
 page that times out a second time is accepted blank and the article is reported `partial`
-(`partial_pages` in its cache file). Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
+(`partial_pages` in its cache file); `ocr_partial_exit=0` makes a run whose only problem is
+partial articles exit 0 instead of 1 (default `1`; unfinished articles always exit 1). The first
+Ctrl+C prints `stopping after this page; Ctrl+C again to stop now`. Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
 book pages are slower. Details: [docs/INDEX.md](docs/INDEX.md#ocr-for-scanned-pdfs-bac-258).
 
 ## Kiwix web server (browse the library)

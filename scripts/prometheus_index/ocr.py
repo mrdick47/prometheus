@@ -518,7 +518,9 @@ class OcrRun:
                     from .engine import SimulatedCrash
                     raise SimulatedCrash()
 
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        hard = False
+        try:
             try:
                 for i in range(n):
                     if i in texts:               # finished before an interruption
@@ -534,21 +536,48 @@ class OcrRun:
                     self._check(lock, page_where)
                     lock.heartbeat()
                 drain(True)
-            except BaseException:
-                # keep finished pages; let running Tesseract calls end before unwinding
-                for f in inflight.values():
-                    f.cancel()
-                try:
-                    drain(True)
-                except BaseException:
-                    pass
+            except BaseException as ex:
+                hard = isinstance(ex, KeyboardInterrupt)    # the second Ctrl+C (Stopper._h)
+                if not hard:
+                    # a clean stop or an error: keep finished pages, let running Tesseract calls
+                    # end before unwinding (a Ctrl+C during this wait is a hard stop, not swallowed)
+                    for f in inflight.values():
+                        f.cancel()
+                    try:
+                        drain(True)
+                    except KeyboardInterrupt:
+                        hard = True
+                    except BaseException:
+                        pass
+                if hard:
+                    # "stop now": never wait for a hung Tesseract call (on Windows that wait cannot
+                    # be interrupted). Finished pages are already on disk; the rest is redone on resume.
+                    abandon(inflight.values())
                 raise
-            finally:
-                doc.close()
+        finally:
+            doc.close()
+            pool.shutdown(wait=not hard, cancel_futures=hard)
         if counters["page_errors"] and all(not texts.get(i) for i in range(n)) and n:
             raise RuntimeError(f"every page failed OCR ({n} pages)")
         text = extract._normalize("\n\n".join(texts.get(i, "") for i in range(n)))
         return text, n, False
+
+
+_ABANDONED: list = []
+
+
+def abandon(futures) -> None:
+    """Remember workers that were still running at a hard stop (see ``hung_workers``)."""
+    for f in futures:
+        f.cancel()
+        if not f.done():
+            _ABANDONED.append(f)
+
+
+def hung_workers() -> bool:
+    """True if a hard stop left a worker thread running. The interpreter would wait for it at exit
+    (concurrent.futures joins its threads), so the entry point exits without waiting: see cli.run."""
+    return any(not f.done() for f in _ABANDONED)
 
 
 def wait_result(fut, slice_s: float = 0.2):

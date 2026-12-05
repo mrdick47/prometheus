@@ -13,7 +13,7 @@ import numpy as np
 from . import extract
 from .config import Source
 from .embed import QUANT, Embedder, quantize_int8
-from .fsutil import atomic_write_json, fsync_dir, read_json, replace_retry, rmtree_retry
+from .fsutil import atomic_write_json, fsync_dir, read_json, replace_retry, rmtree_retry, safe_print
 from .lockfile import LockBusy, SourceLock, hostname
 from .store import REC_DTYPE, IndexStore
 
@@ -51,7 +51,7 @@ class Log:
     def _w(self, level, msg):
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
         if self.echo:
-            print(line, flush=True)
+            safe_print(line)
         if self.path:
             try:
                 with open(self.path, "a", encoding="utf-8") as f:

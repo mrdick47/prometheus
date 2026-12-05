@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import clone as clonemod
 from . import ops
+from .fsutil import safe_streams
 from .config import discover_sources, drives_from, find_root, load_settings
 from .embed import load_embedder
 from .engine import (Cancelled, Interrupted, Log, Run, Stopper, config_signature,
@@ -158,6 +159,7 @@ def select(srcs, names: list[str], cmd: str, max_gb: float, log: Log, sig_state)
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()      # a log line with a character the console code page lacks must not crash a run
     a = parser().parse_args(argv)
     root = find_root()
     settings = load_settings(root)

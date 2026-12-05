@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -105,3 +106,24 @@ def rmtree_retry(path: str | os.PathLike, tries: int = 5) -> None:
             if i == tries - 1:
                 raise
             time.sleep(0.2 * (i + 1))
+
+
+def safe_streams() -> None:
+    """Make stdout/stderr unable to raise UnicodeEncodeError: a character the console or pipe
+    code page cannot hold (Windows cp1252/cp437 with a UTF-8 article title, ZIM name or path in a
+    log line) is written as a \\uXXXX escape instead of crashing the job. The encoding itself is
+    left alone, so whatever reads the pipe sees the same bytes as before."""
+    for st in (sys.stdout, sys.stderr):
+        try:
+            st.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def safe_print(line: str) -> None:
+    """print(line, flush=True) that never dies on an unencodable character."""
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "backslashreplace").decode(enc), flush=True)

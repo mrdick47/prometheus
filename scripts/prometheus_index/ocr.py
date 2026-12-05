@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from typing import Callable
 
@@ -503,7 +504,7 @@ class OcrRun:
                 if not block_all and not fut.done():
                     continue
                 try:
-                    t = fut.result() or ""
+                    t = wait_result(fut) or ""
                 except Exception as ex:
                     counters["page_errors"] += 1
                     self.log.warn(f"{src.id}: OCR {c['path']} page {i + 1}: {type(ex).__name__}: {ex}")
@@ -548,6 +549,15 @@ class OcrRun:
             raise RuntimeError(f"every page failed OCR ({n} pages)")
         text = extract._normalize("\n\n".join(texts.get(i, "") for i in range(n)))
         return text, n, False
+
+
+def wait_result(fut, slice_s: float = 0.2):
+    """fut.result(), waiting in short slices. On Windows a wait with no timeout is not interrupted
+    by Ctrl+C (the signal handler only runs when the wait returns), so a hung Tesseract call would
+    make the run unstoppable."""
+    while not fut.done():
+        futures_wait([fut], timeout=slice_s)
+    return fut.result()      # done: returns at once, or re-raises the worker's own exception
 
 
 def plan(src: Source, settings: dict, count_pages: bool = True, engine: str | None = None) -> dict:

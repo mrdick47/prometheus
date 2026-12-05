@@ -556,6 +556,9 @@ against a byte-exact copy of the deployed file (`tests/index/fixtures/`).
 | "running scripts is disabled" | Use `J:\scripts\torch ...` (the .cmd) or `powershell -ExecutionPolicy Bypass -File J:\scripts\torch.ps1 ...` |
 | `torch kiwix start`: port already serving | Something else is on 8080: `torch kiwix status`, `Get-NetTCPConnection -LocalPort 8080`; or use `-Port 8083` |
 | Library list is missing a new ZIM | It refreshes on the next `torch kiwix start`; or `torch kiwix stop; torch kiwix start` |
+| `kiwix start` warns "could not add ... skipped" or about non-ASCII names | `library.xml` is only marked current when every ZIM was added, so it is rebuilt on the next start until the problem is fixed. Give ZIM files plain ASCII names: `kiwix-manage` reads its arguments in the ANSI code page |
+| `case-collision` in a plan or in `torch status` | J: and I: (NTFS/exFAT) ignore case, so `Alpha_en_...zim` and `alpha_en_...zim`, or index folders `Alpha_en` and `alpha_en`, are one file/folder there. The later source is skipped and a clone refuses to copy over a name that differs only by case; rename one of them first |
+| Non-ASCII characters in a log line | Console output and pipes use a legacy code page on Windows. A character it cannot hold is written as a `\uXXXX` escape instead of stopping the run; the log files under `run\logs` are UTF-8 and show it correctly |
 | Other PCs cannot open the library | `torch kiwix start -Lan`, `torch kiwix firewall status` (then `add`, elevated), use POSEIDON's IP, same subnet, Private network |
 | `index: ... busy` / locked | Another job holds the source: `torch jobs`; wait, `torch pause`, or `torch cancel` |
 | State `stale` / `cap-stale` | `torch update <src>` |

@@ -21,6 +21,7 @@ Layout on a drive:
     apps/_offline/<tool>/<artifact>     installers, archives, wheels; + manifest.json (a copy)
     apps/_staging/<tool>                a tool being built; swapped in only when it verifies
     apps/<dir>, apps/<dir>.prev         the tool, and the copy an update replaced (rollback)
+    apps/<dir>.damaged                  a copy that did not verify when it was replaced (one slot)
     apps/<dir>/.torch-tool.json         what was installed: version, manifest digest, file digest
 
 Updates refuse to run while an index/OCR/clone job, a chain, kiwix-serve, the RAG server or a
@@ -171,6 +172,11 @@ def tool_dir(drive: Path, entry: dict) -> Path:
 def prev_dir(drive: Path, entry: dict) -> Path:
     d = tool_dir(drive, entry)
     return d.with_name(d.name + ".prev")
+
+
+def damaged_dir(drive: Path, entry: dict) -> Path:
+    d = tool_dir(drive, entry)
+    return d.with_name(d.name + ".damaged")
 
 
 def artifact_path(drive: Path, tool: str, a: dict) -> Path:
@@ -488,29 +494,41 @@ def _rename(a: Path, b: Path, tries: int = 20) -> None:
             time.sleep(0.25)
 
 
+_STASHED: dict[Path, str] = {}      # tool dir -> where swap_in put the replaced copy ("prev"/"damaged")
+
+
 def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
-    """staged -> apps/<dir>; the current copy becomes apps/<dir>.prev (an older .prev goes)."""
+    """staged -> apps/<dir>. The replaced copy becomes apps/<dir>.prev (an older .prev goes) when it
+    verifies; a copy that does not verify (damaged, modified, not installed by seed) goes to
+    apps/<dir>.damaged instead (one slot, an older .damaged goes) and the verified .prev stays, so
+    `rollback` still has a good copy to return to."""
     e = man["tools"][tool]
-    dest, prev = tool_dir(drive, e), prev_dir(drive, e)
+    dest, prev, dmg = tool_dir(drive, e), prev_dir(drive, e), damaged_dir(drive, e)
     _guard_own_runtime(dest)
-    if prev.exists():
-        shutil.rmtree(prev)
     had = dest.exists()
+    slot = prev
+    if had and tool_state(drive, man, tool, verify=True)["state"] not in ("ok", "update"):
+        slot = dmg
+    _STASHED[dest] = "damaged" if slot == dmg else "prev"
+    if slot.exists():
+        shutil.rmtree(slot)
     if had:
-        _rename(dest, prev)
+        _rename(dest, slot)
     try:
         _rename(staged, dest)
     except BaseException:
         if had:
-            _rename(prev, dest)
+            _rename(slot, dest)
         raise
 
 
 def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
-    """Undo swap_in: the copy now in apps/<dir> goes, apps/<dir>.prev comes back (or, when there
-    was no copy before the swap, apps/<dir> is simply removed)."""
+    """Undo swap_in: the copy now in apps/<dir> goes and the copy swap_in replaced comes back from
+    apps/<dir>.prev (or .damaged, when it was stashed there); when there was no copy before the
+    swap, apps/<dir> is simply removed."""
     e = man["tools"][tool]
-    dest, prev = tool_dir(drive, e), prev_dir(drive, e)
+    dest = tool_dir(drive, e)
+    back = damaged_dir(drive, e) if _STASHED.get(dest) == "damaged" else prev_dir(drive, e)
     bad = dest.with_name(dest.name + ".failed")
     if bad.exists():
         shutil.rmtree(bad)
@@ -518,7 +536,7 @@ def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
         _rename(dest, bad)
     if had_before:
         try:
-            _rename(prev, dest)
+            _rename(back, dest)
         except BaseException:
             _rename(bad, dest)          # never leave apps/<dir> missing
             raise
@@ -804,7 +822,8 @@ def warn_damaged(rows: list[dict]) -> None:
     for r in rows:
         if r["state"] in ("damaged", "modified"):
             warn(f"{r['dir']} is {r['state']} ({r.get('problem')}); it is reinstalled from apps/_offline and "
-                 f"the damaged copy is kept as {Path(r['dir']).name}.prev")
+                 f"the damaged copy is kept as {Path(r['dir']).name}.damaged "
+                 f"(the verified .prev, if any, stays)")
 
 
 def describe_plan(drive: Path, man: dict, rows: list[dict]) -> dict:
@@ -815,7 +834,7 @@ def describe_plan(drive: Path, man: dict, rows: list[dict]) -> dict:
                 [(r["tool"], r["installed"], r["installed_digest"], r["pinned"], r["pinned_digest"]) for r in rows])
     for r in rows:
         if r["state"] == "unmanaged":
-            warn(f"{r['dir']} exists but was not installed by seed; it is kept as {Path(r['dir']).name}.prev")
+            warn(f"{r['dir']} exists but was not installed by seed; it is kept as {Path(r['dir']).name}.damaged")
     warn_damaged(rows)
     if miss:
         log(f"  needs {len(miss)} artifact(s), {info['fetch_mb']:.1f} MB, downloaded into {offline_dir(drive)} first")

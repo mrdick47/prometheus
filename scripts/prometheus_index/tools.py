@@ -501,25 +501,44 @@ def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
     """staged -> apps/<dir>. The replaced copy becomes apps/<dir>.prev (an older .prev goes) when it
     verifies; a copy that does not verify (damaged, modified, not installed by seed) goes to
     apps/<dir>.damaged instead (one slot, an older .damaged goes) and the verified .prev stays, so
-    `rollback` still has a good copy to return to."""
+    `rollback` still has a good copy to return to.
+
+    Nothing is deleted before the swap has worked: with no current copy (apps/<dir> missing) the
+    slots are not touched at all (a lone .prev is the only copy there is), and an older slot copy is
+    renamed aside, deleted only after the new copy is in place, and put back if a rename fails."""
     e = man["tools"][tool]
     dest, prev, dmg = tool_dir(drive, e), prev_dir(drive, e), damaged_dir(drive, e)
     _guard_own_runtime(dest)
     had = dest.exists()
+    if not had:
+        _STASHED[dest] = "prev"
+        _rename(staged, dest)
+        return
     slot = prev
-    if had and tool_state(drive, man, tool, verify=True)["state"] not in ("ok", "update"):
+    if tool_state(drive, man, tool, verify=True)["state"] not in ("ok", "update"):
         slot = dmg
     _STASHED[dest] = "damaged" if slot == dmg else "prev"
+    aside = slot.with_name(slot.name + ".old")
+    if aside.exists():
+        if slot.exists():
+            shutil.rmtree(aside)            # a leftover from an earlier crash, the slot copy is newer
+        else:
+            _rename(aside, slot)            # a crash after the aside rename: that copy is the slot's
+    moved = False
     if slot.exists():
-        shutil.rmtree(slot)
-    if had:
-        _rename(dest, slot)
+        _rename(slot, aside)
     try:
+        _rename(dest, slot)
+        moved = True
         _rename(staged, dest)
     except BaseException:
-        if had:
-            _rename(slot, dest)
+        if moved:
+            _rename(slot, dest)             # the current copy back where it was
+        if aside.exists():
+            _rename(aside, slot)            # and the older slot copy back too
         raise
+    if aside.exists():
+        shutil.rmtree(aside, ignore_errors=True)
 
 
 def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
@@ -618,7 +637,9 @@ def tool_state(drive: Path, man: dict, tool: str, verify: bool = False) -> dict:
     e = man["tools"][tool]
     d = tool_dir(drive, e)
     rec = read_record(d)
+    dmg = damaged_dir(drive, e)
     st = {"tool": tool, "dir": str(d), "pinned": e["version"], "pinned_digest": entry_digest(e),
+          "damaged": ((read_record(dmg) or {}).get("version") or "yes") if dmg.is_dir() else None,
           "installed": rec.get("version") if rec else None,
           "installed_digest": rec.get("manifest_digest") if rec else None,
           "tree_digest": rec.get("tree_digest") if rec else None,
@@ -644,9 +665,14 @@ def tool_state(drive: Path, man: dict, tool: str, verify: bool = False) -> dict:
 def status(drive: Path, man: dict, tools: list[str], verify: bool) -> int:
     rows = [tool_state(drive, man, t, verify) for t in tools]
     log(f"drive tools on {drive} (manifest {MANIFEST.name}):")
-    log(f"  {'tool':12} {'state':10} {'installed':18} {'pinned':18} {'prev':18}")
+    log(f"  {'tool':12} {'state':10} {'installed':18} {'pinned':18} {'prev':18} {'damaged':18}")
     for r in rows:
-        log(f"  {r['tool']:12} {r['state']:10} {r['installed'] or '-':18} {r['pinned']:18} {r['prev'] or '-':18}")
+        log(f"  {r['tool']:12} {r['state']:10} {r['installed'] or '-':18} {r['pinned']:18} {r['prev'] or '-':18} "
+            f"{r['damaged'] or '-':18}")
+    for r in rows:
+        if r["damaged"]:
+            log(f"  note: {Path(r['dir']).name}.damaged holds a copy that did not verify when it was replaced; "
+                f"delete {Path(r['dir']).name}.damaged when you no longer need it")
     miss = missing_artifacts(drive, man, tools)
     if miss:
         log(f"  offline store: {len(miss)} artifact(s) missing or bad in {offline_dir(drive)} "

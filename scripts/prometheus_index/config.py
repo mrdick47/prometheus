@@ -24,6 +24,7 @@ DEFAULTS = {
     "ocr_lang": "eng",             # Tesseract language(s), e.g. eng or eng+fra
     "ocr_workers": "0",            # parallel Tesseract processes; 0 = half the logical CPUs
     "ocr_page_timeout": "180",     # seconds one page may take in Tesseract; 0 = no limit
+    "ocr_partial_exit": "1",       # 1 = exit 1 when an article finished with timed-out blank pages; 0 = exit 0
     "tesseract_cmd": "",           # empty = PATH, then C:\Program Files\Tesseract-OCR
 }
 

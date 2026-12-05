@@ -387,7 +387,7 @@ def ocr_run(a, drives, settings, srcs, emb, log, root) -> int:
     except ocrmod.OcrUnavailable as e:
         log.error(f"ocr: {e}")
         return 2
-    stopper = Stopper()
+    stopper = Stopper("stopping after this page; Ctrl+C again to stop now")
     stopper.install()
     failed = 0
     results = []
@@ -409,6 +409,11 @@ def ocr_run(a, drives, settings, srcs, emb, log, root) -> int:
         if r.get("status") == "cancelled":
             return 3
         if r.get("status") in ("partial", "busy", "stale"):
+            if (r.get("status") == "partial" and not r.get("errors")
+                    and not ocrmod.partial_exit(settings)):
+                log.warn(f"{s.label}: {r.get('partial_articles', 0)} article(s) finished with blank pages "
+                         f"(timeouts); exit 0 because ocr_partial_exit=0")
+                continue
             failed += 1
     if a.json:
         print(json.dumps(results, indent=1))

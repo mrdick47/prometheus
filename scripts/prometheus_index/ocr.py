@@ -90,6 +90,13 @@ def page_timeout(settings: dict | None) -> int:
         return DEFAULT_PAGE_TIMEOUT
 
 
+def partial_exit(settings: dict | None) -> bool:
+    """``ocr_partial_exit`` (default 1): does a run whose only problem is articles finished with
+    timed-out blank pages exit 1 (the long-standing behaviour: a chain stops there) or 0?"""
+    raw = str((settings or {}).get("ocr_partial_exit", "1")).strip().lower()
+    return raw not in ("0", "no", "false", "off")
+
+
 OCR_ENGINE = engine_id()
 
 
@@ -628,14 +635,18 @@ class OcrRun:
             nums = ", ".join(str(i + 1) for i in sorted(retry_pages))
             raise ArticleIncomplete(f"page(s) {nums} of {n} timed out ({page_timeout(self.settings)} s each); "
                                     f"the article is left unfinished, run `ocr` again to retry them")
-        blank = [i + 1 for i in range(n) if timeout_marker(i).exists()
+        # blank = accepted after two timeouts AND still empty: a leftover "2" marker (a crash between the
+        # marker and the page file) must not mark a page that OCR'd fine on the retry as partial
+        blank = [i + 1 for i in range(n) if not texts.get(i) and timeout_marker(i).exists()
                  and timeout_marker(i).read_text(encoding="ascii", errors="replace").strip() == "2"]
         if blank:
             self._partial[c["hash"]] = blank
             counters["partial_articles"] += 1
             self.log.warn(f"{src.id}: OCR {c['path']}: PARTIAL, page(s) {', '.join(map(str, blank))} of {n} "
                           f"timed out twice and are blank")
-        if counters["page_errors"] and all(not texts.get(i) for i in range(n)) and n:
+        # timeouts that were accepted as blank are not failures (otherwise an article whose every page
+        # times out twice, e.g. a 1-page PDF, raised here on run 2 and only finished on run 3)
+        if counters["page_errors"] - counters["page_timeouts"] and all(not texts.get(i) for i in range(n)) and n:
             raise RuntimeError(f"every page failed OCR ({n} pages)")
         text = extract._normalize("\n\n".join(texts.get(i, "") for i in range(n)))
         return text, n, False

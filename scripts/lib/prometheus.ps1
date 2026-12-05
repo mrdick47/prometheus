@@ -471,7 +471,9 @@ function Stop-PrometheusPid {
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
         return $true
     }
-    if (-not (Confirm-PidImage -ProcId $procId -Name $Name -Image $Image)) {
+    $root = $script:PROMETHEUS_ROOT
+    if (-not $root) { $root = Get-PrometheusRoot }
+    if (-not (Confirm-PidImage -ProcId $procId -Name $Name -Image $Image -Root $root)) {
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
         Write-PrometheusLog -Level WARN -Message "${Name}: stale PID $procId is not ${Name}; PID file removed, process left alone"
         return $true

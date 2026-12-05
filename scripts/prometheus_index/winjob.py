@@ -46,19 +46,20 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(object):
 
 def _structs():
     import ctypes
-    from ctypes import wintypes
+    # DWORD must be c_uint32: ctypes.wintypes.DWORD is c_ulong, which is 8 bytes on
+    # Linux LP64, so the struct would be 152 bytes here and 144 on Windows (LLP64).
 
     class BASIC(ctypes.Structure):
         _fields_ = [
             ("PerProcessUserTimeLimit", ctypes.c_int64),
             ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
+            ("LimitFlags", ctypes.c_uint32),
             ("MinimumWorkingSetSize", ctypes.c_size_t),
             ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
+            ("ActiveProcessLimit", ctypes.c_uint32),
             ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
         ]
 
     class IO(ctypes.Structure):

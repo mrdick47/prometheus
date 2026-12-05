@@ -5,7 +5,9 @@ Ctrl+C works on Windows, and paths past the 260-character limit are caught befor
 No network: downloads are faked; Kit artifacts live in a file:// store."""
 import io
 import json
+import os
 import time
+import http.client
 import urllib.error
 from pathlib import Path
 
@@ -134,6 +136,7 @@ def test_fetch_removes_stale_partials_first(kit):
     stale = drive / "apps/_offline/kiwix-tools/kiwix.zip.part"
     stale.parent.mkdir(parents=True)
     stale.write_bytes(b"half a zip")
+    os.utime(stale, (time.time() - 120, time.time() - 120))   # older than PART_BUSY_SEC
     r = run(drive, man, "fetch")
     assert r.returncode == 0 and "removed 1 partial download" in r.stdout
     assert not stale.exists()
@@ -303,3 +306,83 @@ def test_fetch_model_rejects_a_wrong_checksum_and_keeps_nothing(model, monkeypat
         ops.fetch_model(tmp_path, "m", log=lambda *a: None)
     d = tmp_path / "models/embed/m"
     assert not (d / "model.onnx").exists() and not list(d.glob("*.part"))
+
+
+# -- follow-up nits (CoS review of #23 / #25, BAC-269) -----------------------------------
+def test_incomplete_read_is_retried_then_succeeds(tmp_path, monkeypatch):
+    n = []
+    def once(url, part, t):
+        n.append(1)
+        if len(n) < 2:
+            raise http.client.IncompleteRead(b"half")
+        part.write_bytes(b"payload")
+    monkeypatch.setattr(tools, "_download_once", once)
+    tools.download("https://h/a", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert len(n) == 2 and (tmp_path / "a.bin").read_bytes() == b"payload"
+
+
+def test_a_local_write_error_is_not_retried(tmp_path, monkeypatch):
+    n = []
+    def once(url, part, t):
+        n.append(1)
+        part.write_bytes(b"half")
+        raise tools.LocalWriteError(f"cannot write {part}: [Errno 28] No space left on device")
+    monkeypatch.setattr(tools, "_download_once", once)
+    with pytest.raises(tools.ToolError, match="not retried"):
+        tools.download("https://h/a", tmp_path / "a.bin", art(), sleep=NoSleep())
+    assert len(n) == 1
+    assert not (tmp_path / "a.bin").exists() and not list(tmp_path.glob("*.part"))
+
+
+def test_clear_partials_skips_an_in_flight_part_and_removes_a_stale_one(tmp_path):
+    root = tmp_path / "apps/_offline/t"
+    root.mkdir(parents=True)
+    fresh, stale = root / "live.bin.part", root / "old.bin.part"
+    fresh.write_bytes(b"live")
+    stale.write_bytes(b"old")
+    now = 1_700_000_000.0
+    os.utime(fresh, (now - 10, now - 10))
+    os.utime(stale, (now - 120, now - 120))
+    n = tools.clear_partials(tmp_path, now=now)
+    assert n == 1 and fresh.exists() and not stale.exists()
+    assert tools.PART_BUSY_SEC == 60
+
+
+def test_fetch_model_retries_incomplete_read(model, monkeypatch, tmp_path):
+    spec, onnx, tok = model
+    def flaky(u, n):
+        if n == 1:
+            raise http.client.IncompleteRead(b"half")
+        return Resp(onnx if u.endswith("model.onnx") else tok)
+    fake_urlopen(monkeypatch, flaky)
+    ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    assert (tmp_path / "models/embed/m/model.onnx").read_bytes() == onnx
+    assert not list((tmp_path / "models/embed/m").glob("*.part"))
+
+
+def test_fetch_model_does_not_retry_a_full_disk(model, monkeypatch, tmp_path):
+    import builtins
+    spec, onnx, tok = model
+    fake_urlopen(monkeypatch, lambda u, n: Resp(onnx if u.endswith("model.onnx") else tok))
+    real = builtins.open
+    hits = []
+    def limited(path, mode="r", *a, **k):
+        if str(path).endswith(".part") and "w" in str(mode):
+            hits.append(str(path))
+            raise OSError(28, "No space left on device")
+        return real(path, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", limited)
+    with pytest.raises(RuntimeError, match="not retried"):
+        ops.fetch_model(tmp_path, "m", log=lambda *a: None)
+    assert len(hits) == 1
+    assert not list((tmp_path / "models/embed/m").glob("*.part"))
+
+
+def test_tools_rag_deployguard_and_metacheck_mains_call_safe_streams():
+    import inspect
+    from prometheus_index import deployguard, metacheck, rag
+    for mod in (tools, rag, deployguard, metacheck):
+        lines = [ln.strip() for ln in inspect.getsource(mod.main).splitlines()
+                 if ln.strip() and not ln.strip().startswith("#") and not ln.strip().startswith('"""')]
+        assert lines[0].startswith("def main"), mod.__name__
+        assert lines[1] == "safe_streams()", f"{mod.__name__}.main must call safe_streams() first, got {lines[1:4]}"

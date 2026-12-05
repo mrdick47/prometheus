@@ -142,3 +142,21 @@ def test_status_shows_a_damaged_slot(kit, tmp_path, capsys):
     tools.status(drive, k.man, ["tesseract"], False)
     out2 = capsys.readouterr().out
     assert "tesseract.damaged holds" not in out2
+
+
+def test_only_a_leftover_aside_is_recovered_not_deleted_when_dest_and_prev_are_missing(kit, tmp_path):
+    """dest and .prev both missing, only <slot>.old remains: the early path in swap_in used to
+    skip _recover_aside, and a successful verify then had _commit_swap delete the only previous
+    copy. Recover it onto .prev; leftover asides on both slots are cleared after verify."""
+    k, drive = _two_versions(kit, tmp_path)
+    shutil.rmtree(drive / "apps/tesseract")
+    shutil.move(drive / "apps/tesseract.prev", drive / "apps/tesseract.prev.old")
+    (drive / "apps/tesseract.damaged.old").mkdir()
+    (drive / "apps/tesseract.damaged.old/stale.txt").write_text("leftover")
+    assert not (drive / "apps/tesseract").exists() and not (drive / "apps/tesseract.prev").exists()
+    assert exe(drive, ".prev.old").read_bytes() == b"TESS 5.4.0.20240606"
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    assert tools.tool_state(drive, k.man, "tesseract", verify=True)["state"] == "ok"
+    assert exe(drive).read_bytes() == b"TESS 5.5.1.20260101"
+    assert exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"        # used to be deleted
+    assert not list((drive / "apps").glob("tesseract*.old"))

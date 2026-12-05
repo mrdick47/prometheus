@@ -422,6 +422,8 @@ def ocr_run(a, drives, settings, srcs, emb, log, root) -> int:
 
 def run(argv: list[str] | None = None) -> int:
     """Entry point: main(), a hard Ctrl+C as exit code 130, and no wait for abandoned workers."""
+    from . import winjob
+    winjob.attach()     # Windows: children (Tesseract, etc.) die with this process; no-op elsewhere
     try:
         rc = main(argv)
     except KeyboardInterrupt:

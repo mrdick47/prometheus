@@ -124,11 +124,20 @@ function Get-PidFromFile([string]$File) {
     if ($p) { return [int]$raw }
     return $null
 }
-function Stop-FromPidFile([string]$Name, [string]$File) {
+function Stop-FromPidFile([string]$Name, [string]$File, [string[]]$Image = @()) {
     $procId = Get-PidFromFile $File
     if (-not $procId) {
         if (Test-Path -LiteralPath $File) { Remove-Item -LiteralPath $File -Force }
         Write-Host "${Name}: not running"
+        return
+    }
+    if (-not (Confirm-PidImage -ProcId $procId -Name $Name -Image $Image -Root $Root)) {
+        if (Test-Path -LiteralPath $File) { Remove-Item -LiteralPath $File -Force }
+        if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {
+            Write-Host "${Name}: stale PID $procId is not ${Name}; PID file removed, process left alone"
+        } else {
+            Write-Host "${Name}: not running"
+        }
         return
     }
     Stop-ProcessTree $procId          # the whole tree first (children die with a live parent), then the PID

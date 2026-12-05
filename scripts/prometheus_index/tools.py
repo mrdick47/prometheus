@@ -1201,6 +1201,8 @@ def drive_root(s: str | None) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     safe_streams()
+    from . import winjob
+    winjob.attach()     # Windows: children of tools update/seed die with this process; no-op elsewhere
     ap = argparse.ArgumentParser(prog="tools", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", choices=["fetch", "seed", "status", "update", "rollback", "carry", "compare-venv",
                                     "resolve", "plan-json"])

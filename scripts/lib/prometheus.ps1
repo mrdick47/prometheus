@@ -459,7 +459,7 @@ function Start-PrometheusAi {
 }
 
 function Stop-PrometheusPid {
-    param([string]$Name, [string]$PidFile)
+    param([string]$Name, [string]$PidFile, [string[]]$Image = @())
     $procId = Get-PrometheusPid -File $PidFile
     if (-not $procId) {
         Write-PrometheusLog -Level INFO -Message "${Name}: no PID file; already stopped"
@@ -469,6 +469,13 @@ function Stop-PrometheusPid {
     if (-not (Test-PrometheusPidRunning -ProcessId $procId)) {
         Write-PrometheusLog -Level INFO -Message "${Name}: stale PID $procId; removing"
         Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+        return $true
+    }
+    $root = $script:PROMETHEUS_ROOT
+    if (-not $root) { $root = Get-PrometheusRoot }
+    if (-not (Confirm-PidImage -ProcId $procId -Name $Name -Image $Image -Root $root)) {
+        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+        Write-PrometheusLog -Level WARN -Message "${Name}: stale PID $procId is not ${Name}; PID file removed, process left alone"
         return $true
     }
     Write-PrometheusLog -Level INFO -Message "${Name}: stopping PID $procId"

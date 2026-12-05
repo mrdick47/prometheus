@@ -23,6 +23,7 @@ DEFAULTS = {
     "ocr_dpi": "300",              # page render resolution for Tesseract
     "ocr_lang": "eng",             # Tesseract language(s), e.g. eng or eng+fra
     "ocr_workers": "0",            # parallel Tesseract processes; 0 = half the logical CPUs
+    "ocr_page_timeout": "180",     # seconds one page may take in Tesseract; 0 = no limit
     "tesseract_cmd": "",           # empty = PATH, then C:\Program Files\Tesseract-OCR
 }
 

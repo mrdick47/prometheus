@@ -127,8 +127,10 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
   every pinned file is checked, then the folder is swapped in by rename. The replaced copy is kept
   as `apps\<tool>.prev` for `rollback`, but only when it verifies: a copy that is damaged, modified or was
   not installed by `seed` is moved to `apps\<tool>.damaged` instead (one slot, an older `.damaged` is
-  deleted) and the verified `.prev` stays, so `rollback` always has a good copy to return to. If the swapped-in copy fails its tree-digest check, the
-  swap is reverted at once (the previous copy is current again). `rollback` never leaves
+  deleted) and the verified `.prev` stays, so `rollback` always has a good copy to return to. Nothing is deleted before the swap has worked:
+  with `apps\<tool>` missing, a lone `.prev` is left alone, and an older `.prev`/`.damaged` is
+  renamed aside, kept until the new copy verifies (put back on the slot if a rename fails, or if the new copy does not verify), and deleted only after that. If the swapped-in copy fails its tree-digest check, the
+  swap is reverted at once (the previous copy is current again, and the older slot copy is put back). `rollback` never leaves
   `apps\<tool>` missing: if a rename fails (a locked exe) the current copy goes back, and a `.prev`
   that no longer verifies is not swapped in. `torch tools` runs from a separate copy of the pinned
   Python (`apps\_runner`), so it can swap `apps\python` too.
@@ -151,7 +153,7 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
   `tools status` check that the exe and every pinned file exist at the size recorded at install
   time (a stat, no hashing). A deleted or cut-short file shows as `damaged` / `modified` and
   `seed` reinstalls it (the bad copy is kept as `.damaged`, the verified `.prev` is left alone; delete
-  `apps\<tool>.damaged` when you no longer need it); `tools status -Verify` still re-hashes
+  `apps\<tool>.damaged` when you no longer need it; `torch tools status` lists it in a `damaged` column); `tools status -Verify` still re-hashes
   everything.
 * **Windows 260-character paths:** an archive or wheel whose longest path would pass 259
   characters is refused **before** anything is written, and one within 30 characters of the limit

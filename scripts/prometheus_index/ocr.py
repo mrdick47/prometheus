@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from typing import Callable
 
@@ -54,6 +55,39 @@ WINDOWS_TESSERACT = (r"C:\Program Files\Tesseract-OCR\tesseract.exe",
 
 class OcrUnavailable(RuntimeError):
     """pytesseract / pypdfium2 / the tesseract binary is missing."""
+
+
+class OcrTimeout(Exception):
+    """One page took longer than ``ocr_page_timeout`` (the Tesseract child was killed)."""
+
+
+def tesseract_page(image_to_string: Callable, img, lang: str, limit: int) -> str:
+    """One page through pytesseract. ``limit`` seconds (0 = none): pytesseract kills the Tesseract child
+    when it expires and raises RuntimeError('Tesseract process timeout'), which becomes OcrTimeout."""
+    try:
+        return image_to_string(img, lang=lang, timeout=limit)
+    except RuntimeError as e:
+        if str(e) == "Tesseract process timeout":
+            raise OcrTimeout(f"no result after {limit} s") from None
+        raise
+
+
+class ArticleIncomplete(Exception):
+    """Pages timed out for the first time: the article is left unfinished so a resume retries them."""
+
+
+DEFAULT_PAGE_TIMEOUT = 180
+
+
+def page_timeout(settings: dict | None) -> int:
+    """``ocr_page_timeout`` in seconds: 180 when unset or unreadable, 0 = no limit."""
+    raw = (settings or {}).get("ocr_page_timeout")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_PAGE_TIMEOUT
+    try:
+        return max(0, int(float(str(raw).strip())))
+    except ValueError:
+        return DEFAULT_PAGE_TIMEOUT
 
 
 OCR_ENGINE = engine_id()
@@ -216,11 +250,13 @@ def real_engine(settings: dict | None = None, root: Path | None = None):
     def render(pdf: bytes):
         return Doc(pdf)
 
+    limit = page_timeout(settings)
+
     def recognize(img) -> str:
-        return pytesseract.image_to_string(img, lang=lang)
+        return tesseract_page(pytesseract.image_to_string, img, lang, limit)
 
     return render, recognize, {"tesseract": cmd, "tesseract_from": how, "tesseract_version": version,
-                               "tessdata": probe["tessdata"], "fingerprint": fp,
+                               "tessdata": probe["tessdata"], "fingerprint": fp, "page_timeout": limit,
                                "pypdfium2": getattr(pdfium, "V_PYPDFIUM2", "?"), "lang": lang}
 
 
@@ -261,9 +297,12 @@ def read_cache(src: Source, h: str, engine: str) -> tuple[str, int, str] | None:
     return d["text"], int(d.get("pages", 0)), d["engine"]
 
 
-def write_cache(src: Source, h: str, engine: str, text: str, pages: int, path: str) -> None:
-    body = json.dumps({"engine": engine, "hash": h, "path": path, "pages": pages,
-                       "text": text, "created": time.time()}).encode("utf-8")
+def write_cache(src: Source, h: str, engine: str, text: str, pages: int, path: str,
+                partial_pages: list[int] | None = None) -> None:
+    meta = {"engine": engine, "hash": h, "path": path, "pages": pages, "text": text, "created": time.time()}
+    if partial_pages:
+        meta["partial_pages"] = partial_pages        # pages accepted blank after two timeouts (1-based)
+    body = json.dumps(meta).encode("utf-8")
     atomic_write_bytes(cache_path(src, h), gzip.compress(body, 6))
 
 
@@ -328,6 +367,7 @@ class OcrRun:
         self.max_articles, self.max_pages = max_articles, max_pages
         self.crash_after_pages = crash_after_pages
         self.pages_done = 0
+        self._partial: dict[str, list[int]] = {}      # article hash -> pages accepted blank (timeouts)
         self.t0 = time.time()
         self.job: dict = {}
 
@@ -420,7 +460,8 @@ class OcrRun:
                 todo = todo[:self.max_articles]
             total = len(todo)
             counters = {"articles_ocrd": 0, "from_cache": 0, "pages": 0, "page_errors": 0,
-                        "still_empty": 0, "errors": 0, "chunks": 0}
+                        "still_empty": 0, "errors": 0, "chunks": 0, "page_timeouts": 0,
+                        "partial_articles": 0}
             log.info(f"{src.label}: OCR {total} scanned PDF(s) with {self.engine}, "
                      f"{self.workers} worker(s) {json.dumps(self.info)}")
             self._job("running", entry=0, total=total, counters=counters)
@@ -431,6 +472,10 @@ class OcrRun:
                     text, pages, cached = self._article(arc, c, lock, where, counters)
                 except (Interrupted, Cancelled):
                     raise
+                except ArticleIncomplete as ex:
+                    counters["errors"] += 1          # left unfinished on purpose; the next run retries
+                    log.warn(f"{src.id}: OCR {c['path']}: {ex}")
+                    continue
                 except Exception as ex:
                     counters["errors"] += 1
                     log.warn(f"{src.id}: OCR {c['path']}: {type(ex).__name__}: {ex}")
@@ -447,7 +492,8 @@ class OcrRun:
                               ocr_rows=[(c["path"], c["hash"], self.engine, pages, text)])
                 lock.heartbeat()
                 if not cached:
-                    write_cache(src, c["hash"], self.engine, text, pages, c["path"])
+                    write_cache(src, c["hash"], self.engine, text, pages, c["path"],
+                                self._partial.get(c["hash"]))
                 rmtree_retry(work_dir(src, c["hash"]))
                 counters["articles_ocrd"] += 1
                 counters["from_cache"] += int(cached)
@@ -465,7 +511,7 @@ class OcrRun:
                      f"{counters['pages']} page(s), {counters['chunks']} chunks, "
                      f"{counters['errors']} error(s), {left} still pending")
             self._job("done", entry=total, total=total, counters=counters)
-            return {"status": "ok" if not counters["errors"] else "partial", **counters,
+            return {"status": "ok" if not (counters["errors"] or counters["partial_articles"]) else "partial", **counters,
                     "pending": left, **stats}
         finally:
             st.close()
@@ -497,13 +543,35 @@ class OcrRun:
         inflight: dict = {}
         page_where = dict(where)
 
+        retry_pages: list[int] = []         # first timeout: no blank cache, the article stays unfinished
+        partial_pages: list[int] = []       # second timeout: blank accepted, the article is partial
+
+        def timeout_marker(i: int) -> Path:
+            return wd / f"p{i + 1:05d}.timeouts"
+
         def drain(block_all: bool):
             for i in sorted(list(inflight)):
                 fut = inflight[i]
                 if not block_all and not fut.done():
                     continue
                 try:
-                    t = fut.result() or ""
+                    t = wait_result(fut) or ""
+                except OcrTimeout as ex:
+                    counters["page_errors"] += 1
+                    counters["page_timeouts"] += 1
+                    mk = timeout_marker(i)
+                    seen = mk.exists()               # kept across runs: this is the second timeout
+                    where_ = f"{src.id}: OCR {c['path']} page {i + 1}"
+                    if not seen:
+                        atomic_write_bytes(mk, b"1")
+                        retry_pages.append(i)
+                        self.log.warn(f"{where_}: timed out ({ex}); not cached, a resume retries it")
+                        del inflight[i]
+                        continue
+                    partial_pages.append(i)
+                    atomic_write_bytes(mk, b"2")     # accepted blank (survives a crash before the checkpoint)
+                    self.log.warn(f"{where_}: timed out again ({ex}); accepted as blank, article is partial")
+                    t = ""
                 except Exception as ex:
                     counters["page_errors"] += 1
                     self.log.warn(f"{src.id}: OCR {c['path']} page {i + 1}: {type(ex).__name__}: {ex}")
@@ -517,7 +585,9 @@ class OcrRun:
                     from .engine import SimulatedCrash
                     raise SimulatedCrash()
 
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=self.workers)
+        hard = False
+        try:
             try:
                 for i in range(n):
                     if i in texts:               # finished before an interruption
@@ -533,21 +603,68 @@ class OcrRun:
                     self._check(lock, page_where)
                     lock.heartbeat()
                 drain(True)
-            except BaseException:
-                # keep finished pages; let running Tesseract calls end before unwinding
-                for f in inflight.values():
-                    f.cancel()
-                try:
-                    drain(True)
-                except BaseException:
-                    pass
+            except BaseException as ex:
+                hard = isinstance(ex, KeyboardInterrupt)    # the second Ctrl+C (Stopper._h)
+                if not hard:
+                    # a clean stop or an error: keep finished pages, let running Tesseract calls
+                    # end before unwinding (a Ctrl+C during this wait is a hard stop, not swallowed)
+                    for f in inflight.values():
+                        f.cancel()
+                    try:
+                        drain(True)
+                    except KeyboardInterrupt:
+                        hard = True
+                    except BaseException:
+                        pass
+                if hard:
+                    # "stop now": never wait for a hung Tesseract call (on Windows that wait cannot
+                    # be interrupted). Finished pages are already on disk; the rest is redone on resume.
+                    abandon(inflight.values())
                 raise
-            finally:
-                doc.close()
+        finally:
+            doc.close()
+            pool.shutdown(wait=not hard, cancel_futures=hard)
+        if retry_pages:
+            nums = ", ".join(str(i + 1) for i in sorted(retry_pages))
+            raise ArticleIncomplete(f"page(s) {nums} of {n} timed out ({page_timeout(self.settings)} s each); "
+                                    f"the article is left unfinished, run `ocr` again to retry them")
+        blank = [i + 1 for i in range(n) if timeout_marker(i).exists()
+                 and timeout_marker(i).read_text(encoding="ascii", errors="replace").strip() == "2"]
+        if blank:
+            self._partial[c["hash"]] = blank
+            counters["partial_articles"] += 1
+            self.log.warn(f"{src.id}: OCR {c['path']}: PARTIAL, page(s) {', '.join(map(str, blank))} of {n} "
+                          f"timed out twice and are blank")
         if counters["page_errors"] and all(not texts.get(i) for i in range(n)) and n:
             raise RuntimeError(f"every page failed OCR ({n} pages)")
         text = extract._normalize("\n\n".join(texts.get(i, "") for i in range(n)))
         return text, n, False
+
+
+_ABANDONED: list = []
+
+
+def abandon(futures) -> None:
+    """Remember workers that were still running at a hard stop (see ``hung_workers``)."""
+    for f in futures:
+        f.cancel()
+        if not f.done():
+            _ABANDONED.append(f)
+
+
+def hung_workers() -> bool:
+    """True if a hard stop left a worker thread running. The interpreter would wait for it at exit
+    (concurrent.futures joins its threads), so the entry point exits without waiting: see cli.run."""
+    return any(not f.done() for f in _ABANDONED)
+
+
+def wait_result(fut, slice_s: float = 0.2):
+    """fut.result(), waiting in short slices. On Windows a wait with no timeout is not interrupted
+    by Ctrl+C (the signal handler only runs when the wait returns), so a hung Tesseract call would
+    make the run unstoppable."""
+    while not fut.done():
+        futures_wait([fut], timeout=slice_s)
+    return fut.result()      # done: returns at once, or re-raises the worker's own exception
 
 
 def plan(src: Source, settings: dict, count_pages: bool = True, engine: str | None = None) -> dict:

@@ -267,6 +267,11 @@ scripts/index pause|resume|cancel armypubs_en_all
   * Pages are rendered by pypdfium2 at `ocr_dpi` (300) in grey, so no poppler is needed.
   * Tesseract reads them in `ocr_lang` (eng), `ocr_workers` pages in parallel (0 = half the
     logical CPUs), one thread each.
+  * One page may take `ocr_page_timeout` seconds (180; 0 = no limit): then its Tesseract child is
+    killed, the page counts as a page error and is warned about with path and page, and **no blank
+    page file is written**, so a resume retries it and the article is left unfinished (counted in
+    `errors`). A second timeout on the same page accepts it as blank, the article is finished and
+    reported `partial` (`partial_articles`, and `partial_pages` in its cache file).
   * The page texts are joined, normalised and chunked like any other text and embedded.
   * Only the OCR'd articles get new rows; nothing else is touched.
 * **IDs:** the OCR engine has its own ID, `ocr-tesseract-v1-pdfium-r300-eng-t<version>-d<hash>`:

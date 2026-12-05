@@ -622,3 +622,78 @@ def test_compare_venv_expects_full_parity_with_the_real_venv(tmp_path):
     # a non-CUDA, non-content wheel at another version also breaks parity
     r = cmp(_fake_venv(tmp_path / "tqdm", [d.replace("tqdm-4.70.1", "tqdm-4.0.0") for d in fx]))
     assert r.returncode == 1 and re.search(r"tqdm\s+4\.0\.0\s+4\.70\.1\s+<- differs$", r.stdout, re.M)
+
+
+# -- a damaged copy must not replace the verified .prev (CoS decision, BAC-269) ---------------
+def _exe(drive, suffix=""):
+    return drive / f"apps/tesseract{suffix}/tesseract.exe"
+
+
+def test_reinstalling_a_damaged_tool_keeps_the_verified_prev(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0     # current 5.5, .prev 5.4
+    _exe(drive).write_bytes(b"BITROT-1")                                         # current no longer verifies
+    (drive / "apps/tesseract/extra.txt").write_text("evidence")
+    assert tools.tool_state(drive, k.man, "tesseract")["state"] == "modified"
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0     # reinstall
+    assert tools.tool_state(drive, k.man, "tesseract", verify=True)["state"] == "ok"
+    assert _exe(drive).read_bytes() == b"TESS 5.5.1.20260101"                    # reinstalled
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"           # the good .prev survived
+    assert tools.tool_state(drive, k.man, "tesseract")["prev"] == "5.4.0.20240606"
+    assert _exe(drive, ".damaged").read_bytes() == b"BITROT-1"                   # the bad copy was kept
+    assert (drive / "apps/tesseract.damaged/extra.txt").read_text() == "evidence"
+
+
+def test_damaged_slot_is_single_and_replaced_each_time(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    for n in (1, 2):
+        _exe(drive).write_bytes(b"BITROT-%d" % n)
+        assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+        assert _exe(drive, ".damaged").read_bytes() == b"BITROT-%d" % n          # only the newest
+    assert sorted(p.name for p in (drive / "apps").glob("tesseract*")) == [
+        "tesseract", "tesseract.damaged", "tesseract.prev"]
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"
+
+
+def test_a_missing_file_counts_as_damaged_too(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    _exe(drive).unlink()
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"
+    assert (drive / "apps/tesseract.damaged").is_dir() and not _exe(drive, ".damaged").exists()
+
+
+def test_a_healthy_copy_still_becomes_prev_and_makes_no_damaged_slot(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"
+    assert not (drive / "apps/tesseract.damaged").exists()
+
+
+def test_an_unmanaged_folder_does_not_replace_the_prev_either(kit, tmp_path):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0     # .prev = 5.4
+    (drive / "apps/tesseract/.torch-tool.json").unlink()                         # an old manual unpack
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"
+    assert (drive / "apps/tesseract.damaged").is_dir()
+
+
+def test_auto_revert_after_a_damaged_replace_restores_the_damaged_copy_not_the_prev(kit, tmp_path, monkeypatch):
+    k, drive = _seeded_with_prev(kit, tmp_path)
+    assert tools.update(drive, k.man, ["tesseract"], "apply", True, True) == 0
+    _exe(drive).write_bytes(b"BITROT-1")
+    orig = tools.swap_in
+
+    def swap_then_damage(drive_, man_, tool, staged):
+        orig(drive_, man_, tool, staged)
+        _exe(drive_).write_bytes(b"BITROT-2")                                    # the new copy fails its check
+    monkeypatch.setattr(tools, "swap_in", swap_then_damage)
+    with pytest.raises(tools.ToolError, match="reverted"):
+        tools.update(drive, k.man, ["tesseract"], "apply", True, True)
+    assert _exe(drive).read_bytes() == b"BITROT-1"                               # what was there before
+    assert _exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"           # untouched
+    assert not (drive / "apps/tesseract.damaged").exists()
+    assert not (drive / "apps/tesseract.failed").exists()

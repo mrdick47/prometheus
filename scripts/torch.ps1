@@ -15,6 +15,7 @@ if ($Root.Length -gt 40 -and (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWin
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
 . (Join-Path $ScriptDir 'lib\drive-tools.ps1')
 . (Join-Path $ScriptDir 'lib\kiwix-firewall.ps1')
+. (Join-Path $ScriptDir 'lib\process-tree.ps1')
 
 function Show-Help {
 @"
@@ -130,9 +131,9 @@ function Stop-FromPidFile([string]$Name, [string]$File) {
         Write-Host "${Name}: not running"
         return
     }
-    Stop-Process -Id $procId -ErrorAction SilentlyContinue
+    Stop-ProcessTree $procId          # the whole tree first (children die with a live parent), then the PID
     for ($i = 0; $i -lt 25 -and (Get-Process -Id $procId -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
-    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue }
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) { Stop-ProcessTree $procId -Force }
     Remove-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue
     Write-Host "${Name}: stopped (PID $procId)"
 }

@@ -127,14 +127,26 @@ def job_path(drive: Path, source_id: str) -> Path:
 
 
 class Stopper:
-    """Turns SIGINT/SIGTERM into a flag checked at checkpoint boundaries."""
+    """Turns SIGINT/SIGTERM (and Ctrl+Break on Windows) into a flag checked at checkpoint boundaries.
+
+    The first signal asks for a clean stop at the next checkpoint. A second one means "now": the
+    default handlers come back and KeyboardInterrupt is raised (progress is checkpointed and every
+    write is atomic, so this is safe). Without that, a run stuck outside a checkpoint (a hung
+    Tesseract, a stalled read) could not be stopped from the keyboard on Windows."""
 
     def __init__(self):
         self.flag = False
         self._old = {}
+        self._hits = 0
+
+    def _signals(self):
+        out = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):       # Windows: Ctrl+Break, and a closing console window
+            out.append(signal.SIGBREAK)
+        return out
 
     def install(self):
-        for s in (signal.SIGINT, signal.SIGTERM):
+        for s in self._signals():
             try:
                 self._old[s] = signal.signal(s, self._h)
             except (ValueError, OSError):
@@ -148,7 +160,11 @@ class Stopper:
                 pass
 
     def _h(self, *_a):
+        self._hits += 1
         self.flag = True
+        if self._hits > 1:
+            self.restore()
+            raise KeyboardInterrupt
 
 
 # -- swap-in for rebuilds ------------------------------------------------------

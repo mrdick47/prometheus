@@ -3,6 +3,7 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'process-tree.ps1')   # Stop-ProcessTree (shared with torch.ps1)
 
 function Get-PrometheusRoot {
     if ($env:PROMETHEUS_ROOT) {
@@ -471,7 +472,7 @@ function Stop-PrometheusPid {
         return $true
     }
     Write-PrometheusLog -Level INFO -Message "${Name}: stopping PID $procId"
-    try { Stop-Process -Id $procId -ErrorAction Stop } catch { }
+    try { Stop-ProcessTree $procId } catch { }     # the whole tree first, then the PID
     for ($i = 0; $i -lt 10; $i++) {
         if (-not (Test-PrometheusPidRunning -ProcessId $procId)) {
             Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
@@ -481,7 +482,7 @@ function Stop-PrometheusPid {
         Start-Sleep -Milliseconds 200
     }
     Write-PrometheusLog -Level INFO -Message "${Name}: still running, sending KILL"
-    try { Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue } catch { }
+    try { Stop-ProcessTree $procId -Force } catch { }
     Start-Sleep -Milliseconds 200
     Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     if (Test-PrometheusPidRunning -ProcessId $procId) {

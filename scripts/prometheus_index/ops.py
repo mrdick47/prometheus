@@ -411,16 +411,23 @@ def fetch_model(drive: Path, name: str, log=print) -> Path:
                     # short socket timeout: a stalled read must not outlast Ctrl+C on Windows
                     with urllib.request.urlopen(safe_url(spec["base"] + remote), timeout=NET_TIMEOUT) as r:
                         try:
-                            with open(tmp, "wb") as f:
-                                while True:
-                                    b = r.read(1 << 20)
-                                    if not b:
-                                        break
-                                    f.write(b)
-                                f.flush()
-                                os.fsync(f.fileno())
+                            f = open(tmp, "wb")
                         except OSError as e:
                             raise LocalWriteError(f"cannot write {tmp}: {e}") from e
+                        with f:
+                            while True:
+                                b = r.read(1 << 20)     # network errors stay retryable
+                                if not b:
+                                    break
+                                try:
+                                    f.write(b)
+                                except OSError as e:
+                                    raise LocalWriteError(f"cannot write {tmp}: {e}") from e
+                            try:
+                                f.flush()
+                                os.fsync(f.fileno())
+                            except OSError as e:
+                                raise LocalWriteError(f"cannot write {tmp}: {e}") from e
                     break
                 except LocalWriteError as e:
                     tmp.unlink(missing_ok=True)

@@ -231,10 +231,18 @@ def _download_once(url: str, part: Path, timeout: int) -> None:
     req = urllib.request.Request(safe_url(url), headers={"User-Agent": "prometheus-torch-tools/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         try:
-            with open(part, "wb") as f:
-                shutil.copyfileobj(r, f, 1 << 20)
+            f = open(part, "wb")
         except OSError as e:
             raise LocalWriteError(f"cannot write {part}: {e}") from e
+        with f:
+            while True:
+                b = r.read(1 << 20)         # a network error here must stay retryable (not LocalWriteError)
+                if not b:
+                    break
+                try:
+                    f.write(b)
+                except OSError as e:
+                    raise LocalWriteError(f"cannot write {part}: {e}") from e
 
 
 def _permanent(e: BaseException) -> bool:

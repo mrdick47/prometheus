@@ -20,6 +20,8 @@ import configparser
 import sys
 from pathlib import Path, PurePosixPath
 
+from .fsutil import safe_streams
+
 DEPLOY_ROOTS = ("scripts/",)
 NEVER_DEPLOY = ("config/",)
 DEFAULT_HEADROOM_GB = 10.0   # clone.load_preset's default when the key is missing
@@ -74,6 +76,7 @@ def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    safe_streams()
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["files"] and len(argv) > 1:
         bad = outside_deploy_set(argv[1:])

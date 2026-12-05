@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import http.client
 import json
 import random
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -389,7 +391,7 @@ def _model_file_ok(target: Path, want: str | None, name: str | None = None) -> b
 def fetch_model(drive: Path, name: str, log=print) -> Path:
     import os
 
-    from .tools import NET_TIMEOUT, FETCH_TRIES, _permanent, nap, safe_url
+    from .tools import (FETCH_TRIES, LocalWriteError, NET_TIMEOUT, _permanent, nap, safe_url)
 
     spec = MODEL_FILES[name]
     dest = drive / "models" / "embed" / name
@@ -407,17 +409,25 @@ def fetch_model(drive: Path, name: str, log=print) -> Path:
             for n in range(1, FETCH_TRIES + 1):
                 try:
                     # short socket timeout: a stalled read must not outlast Ctrl+C on Windows
-                    with urllib.request.urlopen(safe_url(spec["base"] + remote), timeout=NET_TIMEOUT) as r, \
-                            open(tmp, "wb") as f:
-                        while True:
-                            b = r.read(1 << 20)
-                            if not b:
-                                break
-                            f.write(b)
-                        f.flush()
-                        os.fsync(f.fileno())
+                    with urllib.request.urlopen(safe_url(spec["base"] + remote), timeout=NET_TIMEOUT) as r:
+                        try:
+                            with open(tmp, "wb") as f:
+                                while True:
+                                    b = r.read(1 << 20)
+                                    if not b:
+                                        break
+                                    f.write(b)
+                                f.flush()
+                                os.fsync(f.fileno())
+                        except OSError as e:
+                            raise LocalWriteError(f"cannot write {tmp}: {e}") from e
                     break
-                except OSError as e:        # URLError, HTTPError, timeouts, resets
+                except LocalWriteError as e:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"cannot download {remote}: {e} (a local write failed, "
+                                       f"e.g. the disk is full; not retried)") from None
+                except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                    # HTTPException covers IncompleteRead, matching tools.download
                     tmp.unlink(missing_ok=True)
                     if _permanent(e) or n == FETCH_TRIES:
                         raise RuntimeError(f"cannot download {remote}: {e}"

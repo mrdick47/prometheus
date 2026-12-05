@@ -399,7 +399,11 @@ torch pause all ; torch resume all             # resumable per page
 ```
 
 Settings in `config\index.conf`: `ocr_dpi=300`, `ocr_lang=eng`, `ocr_workers=0` (= half the cores),
-`defer_ocr=`. Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
+`ocr_page_timeout=180` (seconds one page may take; Tesseract is killed after that, `0` = no limit),
+`defer_ocr=`. A page that times out is a page error and a warning with the path and page number,
+but no blank page is cached, so `torch ocr` again retries it and the article stays unfinished; a
+page that times out a second time is accepted blank and the article is reported `partial`
+(`partial_pages` in its cache file). Throughput measured on the box: ~0.6-0.8 s per page per core (simple pages); dense
 book pages are slower. Details: [docs/INDEX.md](docs/INDEX.md#ocr-for-scanned-pdfs-bac-258).
 
 ## Kiwix web server (browse the library)

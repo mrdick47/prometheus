@@ -3,6 +3,7 @@
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'process-tree.ps1')   # Stop-ProcessTree (shared with torch.ps1)
 
 function Get-PrometheusRoot {
     if ($env:PROMETHEUS_ROOT) {
@@ -457,15 +458,6 @@ function Start-PrometheusAi {
     return 0
 }
 
-function Stop-ProcessTree([int]$ProcId) {
-    # Stop-Process -Force ends one process only and orphans its children (a chain's python, the
-    # tesseract.exe workers); taskkill /T /F walks the whole tree. Off Windows (tests): Stop-Process.
-    if (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows) {
-        & taskkill.exe /PID $ProcId /T /F 2>&1 | Out-Null
-    }
-    Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
-}
-
 function Stop-PrometheusPid {
     param([string]$Name, [string]$PidFile)
     $procId = Get-PrometheusPid -File $PidFile
@@ -480,7 +472,7 @@ function Stop-PrometheusPid {
         return $true
     }
     Write-PrometheusLog -Level INFO -Message "${Name}: stopping PID $procId"
-    try { Stop-Process -Id $procId -ErrorAction Stop } catch { }
+    try { Stop-ProcessTree $procId } catch { }     # the whole tree first, then the PID
     for ($i = 0; $i -lt 10; $i++) {
         if (-not (Test-PrometheusPidRunning -ProcessId $procId)) {
             Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
@@ -490,7 +482,7 @@ function Stop-PrometheusPid {
         Start-Sleep -Milliseconds 200
     }
     Write-PrometheusLog -Level INFO -Message "${Name}: still running, sending KILL"
-    try { Stop-ProcessTree $procId } catch { }
+    try { Stop-ProcessTree $procId -Force } catch { }
     Start-Sleep -Milliseconds 200
     Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     if (Test-PrometheusPidRunning -ProcessId $procId) {

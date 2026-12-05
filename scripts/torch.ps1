@@ -15,6 +15,7 @@ if ($Root.Length -gt 40 -and (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWin
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
 . (Join-Path $ScriptDir 'lib\drive-tools.ps1')
 . (Join-Path $ScriptDir 'lib\kiwix-firewall.ps1')
+. (Join-Path $ScriptDir 'lib\process-tree.ps1')
 
 function Show-Help {
 @"
@@ -123,15 +124,6 @@ function Get-PidFromFile([string]$File) {
     if ($p) { return [int]$raw }
     return $null
 }
-function Stop-ProcessTree([int]$ProcId) {
-    # Stop-Process -Force ends one process only and orphans its children (a chain's python, the
-    # tesseract.exe workers); taskkill /T /F walks the whole tree. Off Windows (tests): Stop-Process.
-    if (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows) {
-        & taskkill.exe /PID $ProcId /T /F 2>&1 | Out-Null
-    }
-    Stop-Process -Id $ProcId -Force -ErrorAction SilentlyContinue
-}
-
 function Stop-FromPidFile([string]$Name, [string]$File) {
     $procId = Get-PidFromFile $File
     if (-not $procId) {
@@ -139,9 +131,9 @@ function Stop-FromPidFile([string]$Name, [string]$File) {
         Write-Host "${Name}: not running"
         return
     }
-    Stop-Process -Id $procId -ErrorAction SilentlyContinue
+    Stop-ProcessTree $procId          # the whole tree first (children die with a live parent), then the PID
     for ($i = 0; $i -lt 25 -and (Get-Process -Id $procId -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 200 }
-    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) { Stop-ProcessTree $procId }
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) { Stop-ProcessTree $procId -Force }
     Remove-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue
     Write-Host "${Name}: stopped (PID $procId)"
 }

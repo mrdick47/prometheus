@@ -154,7 +154,22 @@ def discover_sources(drives: list[Path], allow_unverified: bool = False,
                     src.reason = ("deferred (defer_ocr in index.conf): mostly scanned PDFs; build it "
                                   "with --no-defer, then run index ocr --no-defer")
             out.append(src)
+    mark_case_collisions(out)
     return out
+
+
+def mark_case_collisions(srcs: list[Source]) -> None:
+    """NTFS and exFAT (the J: and I: drives) ignore case: two ZIMs whose ids differ only by case
+    would share one index folder there, and copying both to such a drive overwrites one with the
+    other. Only possible when the library was made on a case-sensitive file system; the later
+    one (by name) is not eligible and says why."""
+    seen: dict[tuple[str, str], Source] = {}
+    for s in sorted(srcs, key=lambda x: x.zim.name):
+        key = (str(s.drive), s.id.casefold())
+        first = seen.setdefault(key, s)
+        if first is not s and first.id != s.id and not s.reason:
+            s.reason = (f"case-collision with {first.zim.name}: ids {first.id!r} and {s.id!r} differ only by "
+                        f"case, so they would share one index folder on NTFS/exFAT; rename one ZIM")
 
 
 def source_index_dirs(drives: list[Path]) -> list[tuple[Path, str]]:

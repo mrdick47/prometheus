@@ -258,12 +258,25 @@ function Update-KiwixLibrary([string]$DriveRoot, $Tools) {
     $tmp = "$xml.tmp"
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
     Write-Host "building library.xml from $($zims.Count) ZIMs ..."
+    # NTFS/exFAT ignore case: two names that differ only by case cannot both be on the drive
+    $dups = @($zims | Group-Object { $_.Name.ToLowerInvariant() } | Where-Object { $_.Count -gt 1 })
+    foreach ($g in $dups) { Write-Warning "library has names that differ only by case ($(($g.Group | ForEach-Object Name) -join ', ')); rename one" }
+    $failed = 0
     foreach ($z in $zims) {
+        if ($z.Name -match '[^\x00-\x7F]') {
+            # kiwix-manage reads its arguments in the ANSI code page: a non-ASCII name can arrive mangled
+            Write-Warning "$($z.Name) has non-ASCII characters in its name; kiwix-manage may not open it (rename it to plain ASCII)"
+        }
         & $Tools.Manage $tmp add $z.FullName | Out-Null
-        if ($LASTEXITCODE -ne 0) { Write-Warning "kiwix-manage could not add $($z.Name) (exit $LASTEXITCODE); skipped" }
+        if ($LASTEXITCODE -ne 0) { Write-Warning "kiwix-manage could not add $($z.Name) (exit $LASTEXITCODE); skipped"; $failed++ }
     }
     Move-Item -LiteralPath $tmp -Destination $xml -Force
-    Set-Content -LiteralPath $stamp -Value $want -NoNewline
+    if ($failed -eq 0) {
+        Set-Content -LiteralPath $stamp -Value $want -NoNewline      # "current" only when every ZIM made it in
+    } else {
+        Remove-Item -LiteralPath $stamp -Force -ErrorAction SilentlyContinue
+        Write-Warning "library.xml is missing $failed ZIM(s); it is rebuilt on the next start until they can be added"
+    }
     return $xml
 }
 function Invoke-Kiwix([string[]]$A) {

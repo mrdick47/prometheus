@@ -278,6 +278,20 @@ def _priority(patterns: list[str], sid: str) -> int:
     return len(patterns)
 
 
+def case_clash(s, cands: list[Path], tgt_index_names: set[str]) -> str | None:
+    """Why this source cannot go to the target: a ZIM or index folder already there has the same
+    name but for case. The drives are NTFS/exFAT, where such a copy would silently replace it."""
+    for z in cands:
+        if z.name != s.zim.name and z.name.casefold() == s.zim.name.casefold():
+            return (f"case-collision: target has {z.name}, source has {s.zim.name} (same name but for case); "
+                    f"on NTFS/exFAT copying would overwrite it. Rename one of them first")
+    for n in sorted(tgt_index_names):
+        if n != s.id and n.casefold() == s.id.casefold():
+            return (f"case-collision: target has index folder {n}, source index is {s.id} (same name but "
+                    f"for case); on NTFS/exFAT they are one folder. Rename one of them first")
+    return None
+
+
 def build_plan(o: Options, log: Log, settings: dict) -> Plan:
     src_root, dst_root = Path(o.src_root), Path(o.dst_root)
     if not src_root.is_dir():
@@ -294,7 +308,9 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
     srcs = discover_sources([src_root], allow_unverified=False, settings=settings)
     tgt_zims: dict[str, list[Path]] = {}
     for z in sorted((dst_root / "library").glob("*.zim")) if (dst_root / "library").is_dir() else []:
-        tgt_zims.setdefault(source_id(z.name), []).append(z)
+        tgt_zims.setdefault(source_id(z.name).casefold(), []).append(z)   # NTFS/exFAT ignore case
+    tgt_index_names = {p.name for p in (dst_root / "index").iterdir() if p.is_dir()} \
+        if (dst_root / "index").is_dir() else set()
 
     elig = []
     for s in srcs:
@@ -324,7 +340,11 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
             it.action, it.reason = "skip", "source index is stale (ZIM changed since it was built); run update"
             continue
         # content on the target
-        cands = tgt_zims.get(s.id, [])
+        cands = tgt_zims.get(s.id.casefold(), [])
+        clash = case_clash(s, cands, tgt_index_names)
+        if clash:
+            it.action, it.reason = "skip", clash
+            continue
         local = None
         for z in cands:
             same = zim_uuid(z) == s_uuid and z.stat().st_size == it.zim_bytes

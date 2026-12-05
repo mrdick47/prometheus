@@ -8,6 +8,10 @@
 $ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
+if ($Root.Length -gt 40 -and (($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows)) {
+    # Windows stops at 260 characters per path (apps\python\Lib\site-packages\... is deep)
+    Write-Warning "the drive folder $Root is $($Root.Length) characters long; paths past 260 fail on Windows. Run Prometheus from the drive root itself (e.g. J:\), not a deep folder."
+}
 $IndexPs1 = Join-Path $ScriptDir 'index.ps1'
 . (Join-Path $ScriptDir 'lib\drive-tools.ps1')
 . (Join-Path $ScriptDir 'lib\kiwix-firewall.ps1')

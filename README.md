@@ -133,6 +133,24 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
 * **Refuses while busy:** any running index/OCR/clone job, chain, kiwix-serve, RAG server or
   llamafile on the drive (PID files, job files, index locks) stops `update`, `rollback` and `seed`.
 * **Before/after table:** every apply prints tool, version and manifest id before and after.
+* **Network and partial files (psp2i lessons):** `tools fetch` checks first that the download hosts
+  are reachable (one connect per host), uses a 20 s socket timeout so Ctrl+C is never stuck behind
+  one long read, retries a failed download up to 4 times (5, 10, 20 s apart), and gives up at once
+  on a 404/403/410 (a gone URL is never retried). An artifact it gives up on is named at the end
+  and the others are kept; run `fetch` again to retry only the missing ones. A download goes to
+  `<file>.part` and is renamed only after the size and sha256 match; stale `.part` files from an
+  interrupted run are deleted at the start of the next `fetch`. The models download
+  (`torch fetch-model`) follows the same rules and no longer trusts a `tokenizer.json` that does
+  not parse.
+* **"Installed" means the files are there:** besides the record file, `seed`, `update` and
+  `tools status` check that the exe and every pinned file exist at the size recorded at install
+  time (a stat, no hashing). A deleted or cut-short file shows as `damaged` / `modified` and
+  `seed` reinstalls it (the bad copy is kept as `.prev`); `tools status -Verify` still re-hashes
+  everything.
+* **Windows 260-character paths:** an archive or wheel whose longest path would pass 259
+  characters is refused **before** anything is written, and one within 30 characters of the limit
+  warns. Run Prometheus from the drive root (`J:\`), not from a deep folder; `torch` warns when the
+  drive folder is longer than 40 characters.
 * **OCR staleness:** an OCR'd article's engine ID includes the Tesseract version and the sha256 of
   its language data (`...-eng-t5.4.0.20240606-d<12 hex>`). Only a change of that ID makes OCR'd
   articles stale (the next `torch ocr` redoes them, in place); `--plan` and the y/N prompt say how

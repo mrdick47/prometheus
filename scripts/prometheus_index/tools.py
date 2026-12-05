@@ -34,14 +34,18 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -58,12 +62,51 @@ class ToolError(RuntimeError):
     pass
 
 
+# Network policy (psp2i lessons 1, 4, 5, 7): short socket timeouts so Ctrl+C is never stuck behind
+# one long blocking read, a bounded number of tries per artifact, and "gone" answers are final.
+NET_TIMEOUT = 20                    # seconds per socket operation (was 120)
+FETCH_TRIES = 4                     # per artifact; backoff 5, 10, 20 s between tries
+PERMANENT_HTTP = {400, 401, 403, 404, 405, 410, 451}   # retrying these never helps
+PATH_LIMIT = 259                    # longest Windows path without \\?\ (MAX_PATH 260 incl. the NUL)
+PATH_WARN = 230
+
+
 def log(msg: str) -> None:
     print(msg, flush=True)
 
 
 def warn(msg: str) -> None:
     print(f"WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def nap(seconds: float, step: float = 0.2) -> None:
+    """Sleep in short slices: on Windows one long time.sleep() delays Ctrl+C until it ends."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(step, left))
+
+
+def safe_url(url: str) -> str:
+    """Percent-encode non-ASCII characters once (UTF-8) and leave existing %XX escapes alone, so a
+    URL is never double-encoded (%C3%B3 -> %C3%83%C2%B3) on its way through urllib."""
+    return urllib.parse.quote(url, safe="%/:?&=#+@!$'()*,;~[]")
+
+
+def check_paths(label: str, root: Path, rels, limit: int | None = None) -> int:
+    """Longest path root/<rel> in characters. On Windows (limit 259 unless given) a path past the
+    limit raises ToolError before anything is written; one near it only warns. limit=0 disables."""
+    lim = PATH_LIMIT if limit is None and os.name == "nt" else (limit or 0)
+    base = len(str(root)) + 1
+    worst = max((base + len(str(r).replace("/", os.sep)) for r in rels), default=0)
+    if lim and worst > lim:
+        raise ToolError(f"{label}: a path would be {worst} characters, past the Windows limit of {lim + 1}; "
+                        f"use a shorter drive root (e.g. J:\\ itself, not a deep folder) and run it again")
+    if lim and worst > lim - (PATH_LIMIT - PATH_WARN):
+        warn(f"{label}: the longest path is {worst} of {lim + 1} characters; a deeper drive folder would fail")
+    return worst
 
 
 # -- manifest ------------------------------------------------------------------
@@ -170,17 +213,77 @@ def missing_artifacts(drive: Path, man: dict, tools: list[str]) -> list[tuple[st
     return out
 
 
-def download(url: str, dest: Path, a: dict, timeout: int = 120) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "prometheus-torch-tools/1"})
+def _download_once(url: str, part: Path, timeout: int) -> None:
+    req = urllib.request.Request(safe_url(url), headers={"User-Agent": "prometheus-torch-tools/1"})
     with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
         shutil.copyfileobj(r, f, 1 << 20)
-    why = check_artifact(part, a)
-    if why:
-        part.unlink(missing_ok=True)
-        raise ToolError(f"{a['file']} from {url}: {why}; not kept")
-    os.replace(part, dest)
+
+
+def _permanent(e: BaseException) -> bool:
+    """A failure that retrying cannot fix: the server says the file is gone or refused, or a
+    local (file://) source does not exist."""
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in PERMANENT_HTTP
+    return isinstance(getattr(e, "reason", None), (FileNotFoundError, PermissionError))
+
+
+def download(url: str, dest: Path, a: dict, timeout: int = NET_TIMEOUT, tries: int = FETCH_TRIES,
+             sleep=nap) -> None:
+    """One pinned artifact -> dest, sha256/size-checked, via dest.part (never kept on a failure
+    or an interrupt). Transient errors retry with backoff; 404 and friends fail at once."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        for n in range(1, tries + 1):
+            try:
+                _download_once(url, part, timeout)
+                break
+            except (urllib.error.URLError, OSError, http.client.HTTPException, socket.timeout) as e:
+                part.unlink(missing_ok=True)
+                if _permanent(e):
+                    raise ToolError(f"{a['file']}: {e} from {url}; not retried (the pinned URL is gone or "
+                                    f"refused: regenerate the manifest)") from None
+                if n == tries:
+                    raise ToolError(f"{a['file']}: {tries} tries failed, last: {e}; finished artifacts are "
+                                    f"kept, run the command again when the connection is back") from None
+                wait = 5 * 2 ** (n - 1)
+                warn(f"{a['file']}: {e}; try {n} of {tries} failed, next in {wait} s")
+                sleep(wait)
+        why = check_artifact(part, a)
+        if why:
+            raise ToolError(f"{a['file']} from {url}: {why}; not kept")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)    # a no-op after the replace; removes it after any error or Ctrl+C
+
+
+def preflight(todo: list, timeout: int = 10) -> None:
+    """Before the first download: can this computer reach the artifact hosts at all? One TCP
+    connect per host, so an unplugged cable says so in seconds instead of after four timeouts."""
+    seen = set()
+    for _t, a, _why in todo:
+        u = urllib.parse.urlsplit(a["url"])
+        if u.scheme not in ("http", "https") or u.hostname in seen:
+            continue
+        seen.add(u.hostname)
+        try:
+            socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout).close()
+        except OSError as e:
+            raise ToolError(f"cannot reach {u.hostname} ({e}); nothing was downloaded. Check the internet "
+                            f"connection, or carry the _offline folder from a seeded drive (torch tools carry)") from None
+
+
+def clear_partials(drive: Path) -> int:
+    """Delete *.part files an earlier interrupted fetch/carry left in apps/_offline."""
+    n = 0
+    root = offline_dir(drive)
+    for p in root.rglob("*.part") if root.is_dir() else []:
+        try:
+            p.unlink()
+            n += 1
+        except OSError:
+            pass
+    return n
 
 
 def write_offline_manifest(drive: Path, man: dict) -> None:
@@ -192,15 +295,28 @@ def write_offline_manifest(drive: Path, man: dict) -> None:
 
 
 def fetch(drive: Path, man: dict, tools: list[str]) -> int:
+    n = clear_partials(drive)
+    if n:
+        log(f"fetch: removed {n} partial download(s) from an earlier run")
     todo = missing_artifacts(drive, man, tools)
     total = sum(a["size"] for _, a, _ in todo)
     log(f"fetch: {len(todo)} artifact(s), {total / 1e6:.1f} MB to download into {offline_dir(drive)}")
+    if todo:
+        preflight(todo)
+    failed = []
     for t, a, why in todo:
         dest = artifact_path(drive, t, a)
         if why != "missing":
             warn(f"{dest}: {why}; downloading it again")
         log(f"  {t}: {a['file']} ({a['size'] / 1e6:.1f} MB)")
-        download(a["url"], dest, a)
+        try:
+            download(a["url"], dest, a)
+        except ToolError as e:       # given up on this one; the rest still download
+            warn(str(e))
+            failed.append(f"{t}/{a['file']}")
+    if failed:
+        raise ToolError(f"{len(failed)} artifact(s) could not be fetched: {', '.join(failed)} "
+                        f"(the others were kept; run fetch again to retry only these)")
     write_offline_manifest(drive, man)
     log("fetch: every artifact present and hash-checked")
     return 0
@@ -253,6 +369,7 @@ def install_wheel(whl: Path, site: Path, prefix: Path) -> str:
     site-packages, .data/data into the prefix. Returns the dist-info directory name."""
     distinfo = None
     with zipfile.ZipFile(whl) as z:
+        check_paths(whl.name, site, [i.filename for i in z.infolist() if not i.filename.endswith("/")])
         for info in z.infolist():
             name = info.filename
             if name.endswith("/"):
@@ -302,18 +419,22 @@ def build_tool(drive: Path, man: dict, tool: str, dest: Path) -> None:
         kind = inst["kind"]
         if kind == "zip":
             with zipfile.ZipFile(src(inst["from"])) as z:
+                check_paths(tool, raw, z.namelist())      # Windows 260-character limit, before writing
                 z.extractall(raw)
             copy_pinned(raw, dest, {k: v for k, v in e["files"].items() if (raw / k).is_file()})
         elif kind == "7z-sfx":       # 7zr.exe unpacks the 7-Zip SFX installer (7z format)
             exe = src(inst["with"])
+            check_paths(tool, raw, e["files"])
             cmd = [str(exe)] if os.name == "nt" else find_7z(drive, {"tools": {}})
             run_7z(cmd, src(inst["from"]), raw, list(e["files"]))
             copy_pinned(raw, dest, e["files"])
         elif kind == "7z":           # NSIS installer unpacked by the drive's 7-Zip, never run
+            check_paths(tool, raw, e["files"])
             run_7z(find_7z(drive, man), src(inst["from"]), raw)
             copy_pinned(raw, dest, e["files"])
         elif kind == "python-embed":
             with zipfile.ZipFile(src(inst["from"])) as z:
+                check_paths(tool, dest, z.namelist())
                 z.extractall(dest)
             pth = sorted(dest.glob("python3*._pth"))
             if not pth:
@@ -347,6 +468,7 @@ def build_tool(drive: Path, man: dict, tool: str, dest: Path) -> None:
     digest, n, size = tree_digest(dest)
     rec = {"tool": tool, "version": e["version"], "manifest_digest": entry_digest(e),
            "tree_digest": digest, "files": n, "bytes": size, "installed": time.time(),
+           "sizes": {rel: (dest / Path(rel)).stat().st_size for rel in e["files"]},
            "artifacts": {a["file"]: a["sha256"] for a in e["artifacts"]}}
     if tool == "tesseract":
         rec["tessdata"] = {Path(k).stem: v for k, v in e["files"].items()
@@ -429,7 +551,7 @@ def rollback(drive: Path, man: dict, tool: str) -> None:
     if had:
         _rename(tmp, prev)
     after = tool_state(drive, man, tool, verify=True)
-    if after["state"] in ("modified", "missing", "unmanaged"):
+    if after["state"] in ("modified", "missing", "unmanaged", "damaged"):
         # the copy we restored is damaged: put the one we replaced back (it becomes current again)
         if had:
             back = dest.with_name(dest.name + ".rollback")
@@ -455,6 +577,25 @@ def _guard_own_runtime(dest: Path) -> None:
 
 
 # -- state ---------------------------------------------------------------------
+def installed_problem(d: Path, e: dict, rec: dict) -> tuple[str, str] | None:
+    """Cheap proof that the pinned files are really on disk (stat only, no hashing): the exe and
+    every file the manifest pins exist, at the size recorded when they were installed. The record
+    file alone proves nothing: a deleted exe or a half-copied folder leaves it behind.
+    None = fine; else ("damaged", why) for a missing file or ("modified", why) for a changed size."""
+    sizes = rec.get("sizes") or {}
+    missing, changed = [], []
+    for rel in dict.fromkeys([e["exe"], *e["files"]]):
+        p = d / Path(rel)
+        if not p.is_file():
+            missing.append(f"{rel} missing")
+        elif rel in sizes and p.stat().st_size != sizes[rel]:
+            changed.append(f"{rel} is {p.stat().st_size} bytes, installed as {sizes[rel]}")
+    bad = missing or changed
+    if not bad:
+        return None
+    return ("damaged" if missing else "modified"), "; ".join(bad[:3]) + (f" (+{len(bad) - 3} more)" if len(bad) > 3 else "")
+
+
 def tool_state(drive: Path, man: dict, tool: str, verify: bool = False) -> dict:
     e = man["tools"][tool]
     d = tool_dir(drive, e)
@@ -472,6 +613,10 @@ def tool_state(drive: Path, man: dict, tool: str, verify: bool = False) -> dict:
         st["state"] = "update"
     else:
         st["state"] = "ok"
+    if rec and st["state"] in ("ok", "update"):
+        bad = installed_problem(d, e, rec)
+        if bad:
+            st["state"], st["problem"] = bad     # damaged / modified: seed and update reinstall it
     if verify and rec and st["state"] in ("ok", "update"):
         if tree_digest(d)[0] != rec.get("tree_digest"):
             st["state"] = "modified"
@@ -655,6 +800,13 @@ def print_table(title: str, rows: list[tuple]) -> None:
         log(f"  {r[0]:12} {r[1] or '-':18} {short(r[2]):13} {r[3] or '-':18} {short(r[4]):13}")
 
 
+def warn_damaged(rows: list[dict]) -> None:
+    for r in rows:
+        if r["state"] in ("damaged", "modified"):
+            warn(f"{r['dir']} is {r['state']} ({r.get('problem')}); it is reinstalled from apps/_offline and "
+                 f"the damaged copy is kept as {Path(r['dir']).name}.prev")
+
+
 def describe_plan(drive: Path, man: dict, rows: list[dict]) -> dict:
     need = [r["tool"] for r in rows]
     miss = missing_artifacts(drive, man, need)
@@ -664,6 +816,7 @@ def describe_plan(drive: Path, man: dict, rows: list[dict]) -> dict:
     for r in rows:
         if r["state"] == "unmanaged":
             warn(f"{r['dir']} exists but was not installed by seed; it is kept as {Path(r['dir']).name}.prev")
+    warn_damaged(rows)
     if miss:
         log(f"  needs {len(miss)} artifact(s), {info['fetch_mb']:.1f} MB, downloaded into {offline_dir(drive)} first")
     if "tesseract" in need:
@@ -763,6 +916,7 @@ def seed(drive: Path, man: dict, tools: list[str]) -> int:
     if not rows:
         log(f"seed: every drive tool on {drive} is installed and pinned; nothing to do")
         return 0
+    warn_damaged(rows)
     why = busy(drive)
     if why:
         log("refusing to seed while something runs on this drive:")
@@ -930,6 +1084,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         man = load_manifest(a.manifest)
         drive = drive_root(a.drive)
+        if os.name == "nt" and len(str(drive)) > 40:
+            warn(f"{drive} is {len(str(drive))} characters long; Windows stops at 260 per path. Use a short "
+                 f"root such as J:\\ (the drive letter itself)")
         names = [x for t in a.tools for x in t.split(",") if x]
         tools = tools_order(man, names or None)
         if a.cmd == "fetch":

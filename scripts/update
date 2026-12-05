@@ -164,7 +164,13 @@ fi
 if [ "$LOCK_RC" -ne 0 ]; then
   exit 0
 fi
-trap 'update_lock_release' EXIT INT HUP TERM
+# Release the lock on every way out. A trap on INT/HUP/TERM that only runs a command lets the
+# script carry on after Ctrl+C or a stop request, so those traps exit (130/129/143) and the EXIT
+# trap then releases the lock.
+trap 'update_lock_release' EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
 
 if update_already_done_today && [ "$FLAG_FORCE" -eq 0 ]; then
   update_log INFO "already updated today ($(cat "$PROMETHEUS_ROOT/run/last-update")); nothing to do"

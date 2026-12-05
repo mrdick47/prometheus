@@ -415,5 +415,24 @@ def ocr_run(a, drives, settings, srcs, emb, log, root) -> int:
     return 1 if failed else 0
 
 
+def run(argv: list[str] | None = None) -> int:
+    """Entry point: main(), a hard Ctrl+C as exit code 130, and no wait for abandoned workers."""
+    try:
+        rc = main(argv)
+    except KeyboardInterrupt:
+        rc = 130
+    from . import ocr
+    if ocr.hung_workers():
+        # A hard stop left a Tesseract call running; a normal exit would join its thread and hang.
+        # Everything durable is already written (atomic writes, checkpoints), so leave now.
+        for st in (sys.stdout, sys.stderr):
+            try:
+                st.flush()
+            except Exception:
+                pass
+        os._exit(rc)
+    return rc
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

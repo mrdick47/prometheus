@@ -527,15 +527,46 @@ def _rename(a: Path, b: Path, tries: int = 20) -> None:
 _STASHED: dict[Path, str] = {}      # tool dir -> where swap_in put the replaced copy ("prev"/"damaged")
 
 
+def _aside(slot: Path) -> Path:
+    return slot.with_name(slot.name + ".old")
+
+
+def _recover_aside(slot: Path, dest_verified: bool) -> None:
+    """A leftover <slot>.old from a previous swap_in, which now stays until verify succeeds."""
+    aside = _aside(slot)
+    if not aside.exists():
+        return
+    if not slot.exists():
+        _rename(aside, slot)            # a crash after the aside rename: that copy is the slot's
+    elif dest_verified:
+        shutil.rmtree(aside)            # previous swap verified; leftover cleanup did not run
+    # else dest did not verify: the aside is still the older slot copy and must stay
+
+
+def _slot_for(drive: Path, man: dict, tool: str) -> Path:
+    """The slot swap_in used (or would use) for this dest, from _STASHED when set."""
+    e = man["tools"][tool]
+    dest = tool_dir(drive, e)
+    return damaged_dir(drive, e) if _STASHED.get(dest) == "damaged" else prev_dir(drive, e)
+
+
+def _commit_swap(drive: Path, man: dict, tool: str) -> None:
+    """Verify succeeded: the older slot copy in <slot>.old can go."""
+    aside = _aside(_slot_for(drive, man, tool))
+    if aside.exists():
+        shutil.rmtree(aside, ignore_errors=True)
+
+
 def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
     """staged -> apps/<dir>. The replaced copy becomes apps/<dir>.prev (an older .prev goes) when it
     verifies; a copy that does not verify (damaged, modified, not installed by seed) goes to
     apps/<dir>.damaged instead (one slot, an older .damaged goes) and the verified .prev stays, so
     `rollback` still has a good copy to return to.
 
-    Nothing is deleted before the swap has worked: with no current copy (apps/<dir> missing) the
-    slots are not touched at all (a lone .prev is the only copy there is), and an older slot copy is
-    renamed aside, deleted only after the new copy is in place, and put back if a rename fails."""
+    Nothing is deleted before the new copy has verified: with no current copy (apps/<dir> missing)
+    the slots are not touched at all (a lone .prev is the only copy there is), and an older slot
+    copy is renamed aside, kept until apply verifies, put back on the slot by unswap (or if a
+    rename fails), and deleted only after that."""
     e = man["tools"][tool]
     dest, prev, dmg = tool_dir(drive, e), prev_dir(drive, e), damaged_dir(drive, e)
     _guard_own_runtime(dest)
@@ -544,16 +575,25 @@ def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
         _STASHED[dest] = "prev"
         _rename(staged, dest)
         return
-    slot = prev
-    if tool_state(drive, man, tool, verify=True)["state"] not in ("ok", "update"):
-        slot = dmg
+    st = tool_state(drive, man, tool, verify=True)["state"]
+    dest_verified = st in ("ok", "update")
+    slot = prev if dest_verified else dmg
     _STASHED[dest] = "damaged" if slot == dmg else "prev"
-    aside = slot.with_name(slot.name + ".old")
-    if aside.exists():
-        if slot.exists():
-            shutil.rmtree(aside)            # a leftover from an earlier crash, the slot copy is newer
-        else:
-            _rename(aside, slot)            # a crash after the aside rename: that copy is the slot's
+    # leftover recovery for both slots, consistent with the aside now living until verify
+    _recover_aside(prev, dest_verified)
+    _recover_aside(dmg, dest_verified)
+    aside = _aside(slot)
+    # dest did not verify and this slot still has an older copy aside (a crashed apply):
+    # put the copies back so the aside path is free, then stash as usual.
+    if not dest_verified and slot.exists() and aside.exists() and dest.exists():
+        bad = dest.with_name(dest.name + ".failed")
+        if bad.exists():
+            shutil.rmtree(bad)
+        _rename(dest, bad)
+        _rename(slot, dest)
+        _rename(aside, slot)
+        shutil.rmtree(bad, ignore_errors=True)
+        # dest is once more the previous (unverified) copy; slot holds the older one
     moved = False
     if slot.exists():
         _rename(slot, aside)
@@ -567,17 +607,17 @@ def swap_in(drive: Path, man: dict, tool: str, staged: Path) -> None:
         if aside.exists():
             _rename(aside, slot)            # and the older slot copy back too
         raise
-    if aside.exists():
-        shutil.rmtree(aside, ignore_errors=True)
+    # leave aside in place until apply verifies (unswap puts it back; _commit_swap deletes it)
 
 
 def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
     """Undo swap_in: the copy now in apps/<dir> goes and the copy swap_in replaced comes back from
-    apps/<dir>.prev (or .damaged, when it was stashed there); when there was no copy before the
-    swap, apps/<dir> is simply removed."""
+    apps/<dir>.prev (or .damaged, when it was stashed there); the older slot copy, still aside as
+    <slot>.old, is renamed back onto the slot. When there was no copy before the swap, apps/<dir>
+    is simply removed."""
     e = man["tools"][tool]
     dest = tool_dir(drive, e)
-    back = damaged_dir(drive, e) if _STASHED.get(dest) == "damaged" else prev_dir(drive, e)
+    back = _slot_for(drive, man, tool)
     bad = dest.with_name(dest.name + ".failed")
     if bad.exists():
         shutil.rmtree(bad)
@@ -589,6 +629,9 @@ def unswap(drive: Path, man: dict, tool: str, had_before: bool) -> None:
         except BaseException:
             _rename(bad, dest)          # never leave apps/<dir> missing
             raise
+        aside = _aside(back)
+        if aside.exists():
+            _rename(aside, back)        # the older slot copy back where it was
     shutil.rmtree(bad, ignore_errors=True)
 
 
@@ -933,9 +976,10 @@ def apply(drive: Path, man: dict, rows: list[dict], allow_fetch: bool) -> int:
         swap_in(drive, man, t, staged)
         after = tool_state(drive, man, t, verify=True)
         if after["state"] != "ok":
-            unswap(drive, man, t, had)      # auto-revert: the previous copy is current again
+            unswap(drive, man, t, had)      # auto-revert: previous current and the older slot copy
             raise ToolError(f"{t}: installed copy does not verify ({after['state']}); reverted to the "
                             f"previous copy ({before['installed'] or 'none'}); nothing else changed")
+        _commit_swap(drive, man, t)         # verify succeeded: the older copy in <slot>.old can go
         log(f"{t}: installed {after['installed']} at {after['dir']}")
         done.append((t, before["installed"], before["installed_digest"], after["installed"], after["installed_digest"]))
     try:

@@ -129,8 +129,8 @@ torch tools rollback tesseract      # swap apps\tesseract and apps\tesseract.pre
   not installed by `seed` is moved to `apps\<tool>.damaged` instead (one slot, an older `.damaged` is
   deleted) and the verified `.prev` stays, so `rollback` always has a good copy to return to. Nothing is deleted before the swap has worked:
   with `apps\<tool>` missing, a lone `.prev` is left alone, and an older `.prev`/`.damaged` is
-  renamed aside and removed only once the new copy is in place (it is put back if a rename fails). If the swapped-in copy fails its tree-digest check, the
-  swap is reverted at once (the previous copy is current again). `rollback` never leaves
+  renamed aside, kept until the new copy verifies (put back on the slot if a rename fails, or if the new copy does not verify), and deleted only after that. If the swapped-in copy fails its tree-digest check, the
+  swap is reverted at once (the previous copy is current again, and the older slot copy is put back). `rollback` never leaves
   `apps\<tool>` missing: if a rename fails (a locked exe) the current copy goes back, and a `.prev`
   that no longer verifies is not swapped in. `torch tools` runs from a separate copy of the pinned
   Python (`apps\_runner`), so it can swap `apps\python` too.

@@ -103,6 +103,29 @@ def test_a_crash_that_left_the_slot_aside_is_recovered_by_the_next_swap(kit, tmp
     assert exe(drive, ".prev").read_bytes() == b"TESS 5.5.1.20260101"       # the 5.5 that was current
 
 
+
+def test_auto_revert_after_a_verify_failure_keeps_the_older_prev(kit, tmp_path, monkeypatch):
+    """swap_in used to delete <slot>.old right after the renames, before apply verifies.
+    A verify failure plus auto-revert then lost the older .prev (CoS round 3 on #29)."""
+    k, drive = _two_versions(kit, tmp_path)
+    _pin_newer(k, drive, tmp_path)                               # healthy 5.5 current: the slot is .prev
+    orig = tools.swap_in
+
+    def swap_then_damage(drive_, man_, tool, staged):
+        orig(drive_, man_, tool, staged)
+        exe(drive_).write_bytes(b"BITROT-NEW")                   # the new copy fails its check
+        # the older copy must still be aside until verify succeeds
+        assert exe(drive_, ".prev.old").read_bytes() == b"TESS 5.4.0.20240606"
+
+    monkeypatch.setattr(tools, "swap_in", swap_then_damage)
+    with pytest.raises(tools.ToolError, match="reverted"):
+        tools.update(drive, k.man, ["tesseract"], "apply", True, True)
+    assert exe(drive).read_bytes() == b"TESS 5.5.1.20260101"     # previous current restored
+    assert exe(drive, ".prev").read_bytes() == b"TESS 5.4.0.20240606"  # used to be lost
+    assert not list((drive / "apps").glob("tesseract*.old"))
+    assert not (drive / "apps/tesseract.failed").exists()
+
+
 # -- status shows .damaged ----------------------------------------------------------------------------
 def test_status_shows_a_damaged_slot(kit, tmp_path, capsys):
     k, drive = _two_versions(kit, tmp_path)

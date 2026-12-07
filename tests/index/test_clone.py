@@ -775,3 +775,24 @@ def test_cap_only_difference_is_stale(pair):
     plan, code, _ = pair.clone()
     assert code == 0 and by_id(plan, s.id).status == "copied"
     assert inspect_index(pair.target_index(s.id))["max_chunks"] == 32768
+
+
+def test_clone_copies_drive_root_launchers_and_readme(pair, monkeypatch, capsys):
+    """A successful clone also puts the drive-root double-click launchers and README.txt on the
+    target; --plan writes nothing; a stale target copy is replaced."""
+    from prometheus_index.clone import ROOT_FILES
+    pair.source("alpha", "alpha")
+    for i, name in enumerate(ROOT_FILES):
+        (pair.j.root / name).write_bytes(f"root file {i}\r\n".encode())
+    (pair.i.root / "README.txt").write_bytes(b"old readme\r\n")
+    monkeypatch.setattr(cli, "find_root", lambda *a, **k: pair.j.root)
+    monkeypatch.setattr(cli, "load_settings", lambda root: pair.j.settings)
+
+    assert cli.main(["clone", "--to", str(pair.i.root), "--headroom-gb", "0", "--plan"]) == 0
+    assert not (pair.i.root / "Start Library.bat").exists()
+    assert (pair.i.root / "README.txt").read_bytes() == b"old readme\r\n"
+
+    assert cli.main(["clone", "--to", str(pair.i.root), "--headroom-gb", "0"]) == 0
+    for name in ROOT_FILES:
+        assert (pair.i.root / name).read_bytes() == (pair.j.root / name).read_bytes(), name
+    assert "drive-root launchers: copied" in capsys.readouterr().out

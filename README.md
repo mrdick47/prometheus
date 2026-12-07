@@ -38,6 +38,40 @@ works even where script execution is blocked. `.\scripts\torch.ps1 <verb>` is th
 scripts find the drive root from their own location: run the copy on the drive you want to act on
 (or pass `-Drive`).
 
+**Double-click launchers (Windows).** On Windows, run Prometheus by double-clicking a `.bat` file
+in File Explorer. Each launcher runs its PowerShell script with `-ExecutionPolicy Bypass`, so it
+works from any drive letter and where script execution is blocked, and passes arguments through.
+If the script exits with an error, the window shows the exit code and waits for a key (`pause`) so
+it doesn't vanish; a clean exit (exit code 0) closes it.
+
+*Drive root (day to day).* The repo root is the drive root, so these sit next to `library\` on the
+drive, with a short plain-text `README.txt`:
+
+| File | Does | Runs |
+| --- | --- | --- |
+| `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
+| `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
+| `Start AI.bat` | Start the RAG search API -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start` |
+| `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
+| `README.txt` | This short guide, in plain text | |
+
+Each root launcher runs
+`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\torch.ps1" <verb> %*`, so every
+script still lives in one copy, in `scripts\`.
+
+*`scripts\` (supplemental).* Less frequent jobs have a `.bat` next to their `.ps1`:
+`index.bat`, `clone-drive.bat`, `update.bat`, `start-auto.bat`, `install-schedule.bat` and
+`uninstall-schedule.bat`; for `torch` itself, `torch.cmd`. Each runs
+`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0<name>.ps1" %*`. The daily actions
+above are only in the drive root, not duplicated here (`torch seed` and `torch tools ...` are
+`torch` verbs, so run them through `torch.cmd`). Running a `.ps1` directly, e.g.
+`powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1`, stays available as the advanced way.
+
+*Cloning to another drive* (`torch clone -To I:\`, `index clone`, `clone-drive`) also copies the
+drive-root launchers and `README.txt` from the source drive root to the target drive root once the
+clone succeeds. It does not copy `scripts\`, so the target needs its own `scripts\` for those
+launchers to work.
+
 The front door was called `prom` (`prom.cmd` / `prom.ps1`) until 2026-11-30; it is now `torch`
 with the same verbs and options, and a deploy removes the old names so only one front door exists.
 
@@ -594,7 +628,9 @@ against a byte-exact copy of the deployed file (`tests/index/fixtures/`).
   [docs/QUICKSTART.md](docs/QUICKSTART.md) · [tests/README.md](tests/README.md).
 - Older launchers (still supported): `start-library.ps1|.sh`, `start-ai.ps1|.sh <low|mid|high>`,
   `start-auto.ps1|.sh`, `stop.ps1|.sh`, `clone-drive(.ps1)`, `index(.ps1)`, `update(.ps1)`,
-  `install-schedule(.ps1)`. Raw commands if no script runs:
+  `install-schedule(.ps1)`; on Windows they have double-click `.bat` launchers in the drive root
+  (daily use) or beside them in `scripts\` (see Quick start).
+  Raw commands if no script runs:
   `apps\windows-x86_64\kiwix-serve.exe --port 8080 J:\library\*.zim` (Linux:
   `./apps/linux-x86_64/kiwix-serve --port 8080 library/*.zim`), and
   `models\mid\<model>.llamafile --server --nobrowser --host 127.0.0.1 --port 8081`.

@@ -90,3 +90,60 @@ def test_readme_documents_seeding_and_tool_updates():
     man = json.loads((REPO / "scripts/prometheus_index/tools-manifest.json").read_text(encoding="utf-8"))
     for t in man["tools"].values():
         assert t["version"] in README, t["version"]       # the table shows the pinned versions
+
+
+# Double-click launchers (Windows).
+# Drive root: everyday launchers + plain README.txt. scripts\: supplemental launchers only.
+ROOT_LAUNCHERS = {
+    "Start Library.bat": "kiwix start",
+    "Stop Library.bat": "kiwix stop",
+    "Start AI.bat": "ai start",
+    "Search.bat": "query",
+}
+SCRIPTS_BAT_LAUNCHERS = ("clone-drive", "index", "install-schedule", "start-auto",
+                         "uninstall-schedule", "update")
+DAILY_PS1 = ("start-library", "start-ai", "stop")
+
+
+def _is_crlf(data: bytes) -> bool:
+    return b"\r\n" in data and b"\n" not in data.replace(b"\r\n", b"")
+
+
+def test_drive_root_has_everyday_launchers_and_readme_txt():
+    for name, verb in ROOT_LAUNCHERS.items():
+        bat = (REPO / name).read_bytes()
+        assert bat.startswith(b"@echo off\r\nsetlocal\r\n"), name
+        assert _is_crlf(bat), f"{name} is not CRLF"
+        text = bat.decode("ascii")
+        assert (f'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" {verb}'
+                in text), name
+        assert "pause" in text and "exit /b %RC%" in text, name
+    readme = (REPO / "README.txt").read_bytes()
+    assert _is_crlf(readme)
+    for name in ROOT_LAUNCHERS:
+        assert name.encode() in readme, name
+    root_bats = sorted(p.name for p in REPO.glob("*.bat"))
+    assert root_bats == sorted(ROOT_LAUNCHERS), root_bats
+
+
+def test_scripts_supplemental_launchers_and_no_daily_duplicates():
+    scripts = REPO / "scripts"
+    for name in SCRIPTS_BAT_LAUNCHERS:
+        assert (scripts / f"{name}.ps1").is_file(), name
+        bat = (scripts / f"{name}.bat").read_bytes()
+        assert bat.startswith(b"@echo off\r\nsetlocal\r\n"), name
+        assert _is_crlf(bat), f"{name}.bat is not CRLF"
+        text = bat.decode("ascii")
+        assert f'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0{name}.ps1" %*' in text, name
+        assert "pause" in text and "exit /b %RC%" in text, name
+    # daily-use launchers live only in the drive root
+    for name in DAILY_PS1:
+        assert (scripts / f"{name}.ps1").is_file(), name
+        assert not (scripts / f"{name}.bat").exists(), name
+    assert (scripts / "torch.cmd").is_file() and not (scripts / "torch.bat").exists()
+    # helper modules and scripts only called by other scripts get no launcher
+    for helper in ("torch-chain", "run-scheduled-update"):
+        assert not (scripts / f"{helper}.bat").exists(), helper
+    assert not list((scripts / "lib").glob("*.bat"))
+    attrs = (REPO / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.bat text eol=crlf" in attrs

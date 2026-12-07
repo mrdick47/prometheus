@@ -821,6 +821,35 @@ def summary(plan: Plan, items: list[Item], code: int) -> str:
     return "\n".join(lines)
 
 
+# Double-click launchers and the plain README in the drive root (repo root == drive root).
+ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt")
+
+
+def carry_root_files(src_root: Path, dst_root: Path, log: Log) -> list[str]:
+    """Copy the drive-root launchers and README.txt from the source drive root to the target
+    drive root (hash-checked, atomic). Files the source does not have are skipped; a target
+    copy that differs is replaced. Returns the names copied."""
+    copied = []
+    for name in ROOT_FILES:
+        s = Path(src_root) / name
+        if not s.is_file():
+            continue
+        d = Path(dst_root) / name
+        data = s.read_bytes()
+        if d.is_file() and d.read_bytes() == data:
+            continue
+        atomic_write_bytes(d, data)
+        if d.read_bytes() != data:
+            raise CloneError(f"copy of {name} to {dst_root} does not verify")
+        copied.append(name)
+    if copied:
+        log.info(f"drive-root launchers: copied {', '.join(copied)} to {dst_root}")
+    else:
+        log.info(f"drive-root launchers: {dst_root} already has the source's root files "
+                 "(or the source has none)")
+    return copied
+
+
 def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     if not a.to:
         print("usage: index clone --to <target drive root> [--from <source drive root>] "
@@ -853,6 +882,12 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     c = Cloner(plan, settings, log, discard=o.discard)
     code = c.run()
     log.info(summary(plan, plan.items, code))
+    if code == 0:
+        # the target gets the same drive-root launchers (Start Library.bat, ...) and README.txt
+        try:
+            carry_root_files(plan.src_root, plan.dst_root, log)
+        except (OSError, CloneError) as e:
+            log.error(f"drive-root launchers: not copied to {plan.dst_root}: {e}")
     if a.json:
         print(json.dumps([{"source": i.id, "status": i.status, "detail": i.detail,
                            "bytes": i.bytes_copied} for i in plan.items], indent=1))

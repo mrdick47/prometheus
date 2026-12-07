@@ -1,8 +1,9 @@
 """Deploy guard (BAC-260): what a deploy may copy, and config changes it must refuse.
 
     python -m prometheus_index.deployguard files <repo-relative path>...
-        exit 0 when every path is inside the deploy set (scripts/ only), else 1 and the
-        offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
+        exit 0 when every path is inside the deploy set (scripts/ plus the five drive-root
+        files "Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat",
+        "README.txt", by exact name), else 1 and the offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
         is never deployed: drive configs are changed on purpose, one key at a time.
         Run it on the files a deploy deletes too (renamed away or removed in the PR): the
         same rule applies, so a deploy never deletes anything outside scripts/.
@@ -23,6 +24,9 @@ from pathlib import Path, PurePosixPath
 from .fsutil import safe_streams
 
 DEPLOY_ROOTS = ("scripts/",)
+# the five drive-root files, by exact name (double-click launchers + plain README.txt)
+DEPLOY_ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat",
+                     "README.txt")
 NEVER_DEPLOY = ("config/",)
 DEFAULT_HEADROOM_GB = 10.0   # clone.load_preset's default when the key is missing
 
@@ -38,7 +42,7 @@ def outside_deploy_set(paths: list[str]) -> list[str]:
     for raw in paths:
         p = norm(raw)
         if (p.startswith(NEVER_DEPLOY) or ".." in PurePosixPath(p).parts
-                or not p.startswith(DEPLOY_ROOTS)):
+                or not (p.startswith(DEPLOY_ROOTS) or p in DEPLOY_ROOT_FILES)):
             bad.append(raw)
     return bad
 

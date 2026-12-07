@@ -823,31 +823,73 @@ def summary(plan: Plan, items: list[Item], code: int) -> str:
 
 # Double-click launchers and the plain README in the drive root (repo root == drive root).
 ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt")
+# What the target needs to run the launchers and torch on its own: the whole scripts\ tree and the
+# installed portable drive tools (tools-manifest "dir": apps/python, apps/kiwix-tools,
+# apps/tesseract, apps/7zip). apps\_offline is carried + seeded by `torch clone` / chain
+# -SeedTarget; models\ and library\ are large data and not part of this step.
+DRIVE_TREES = ("scripts", "apps/python", "apps/kiwix-tools", "apps/tesseract", "apps/7zip")
+SKIP_DIRS = {"__pycache__"}
+SKIP_SUFFIXES = (".pyc", ".pyo", TMP_SUFFIX)
 
 
-def carry_root_files(src_root: Path, dst_root: Path, log: Log) -> list[str]:
-    """Copy the drive-root launchers and README.txt from the source drive root to the target
-    drive root (hash-checked, atomic). Files the source does not have are skipped; a target
-    copy that differs is replaced. Returns the names copied."""
-    copied = []
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return (a.stat().st_size == b.stat().st_size
+                and sha256_file(a) == sha256_file(b))
+    except OSError:
+        return False
+
+
+def _copy_verified(s: Path, d: Path) -> None:
+    """Copy s to d through a temp file; the temp copy must have the source's SHA-256."""
+    want = sha256_file(s)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    tmp = d.with_name(d.name + TMP_SUFFIX)
+    shutil.copyfile(s, tmp)
+    if sha256_file(tmp) != want:
+        tmp.unlink(missing_ok=True)
+        raise CloneError(f"copy of {s} to {d} does not verify (sha256)")
+    replace_retry(tmp, d)
+
+
+def carry_drive_files(src_root: Path, dst_root: Path, log: Log) -> dict:
+    """Own clone step: copy the drive-root launchers + README.txt, scripts and the installed
+    portable tools from the source drive to the target drive. Incremental: a target file with
+    the same SHA-256 is skipped. Every copied file is verified by SHA-256. Nothing is deleted."""
+    src_root, dst_root = Path(src_root), Path(dst_root)
+    res = {"copied": 0, "skipped": 0, "failed": []}
+    pairs: list[tuple[Path, Path]] = []
     for name in ROOT_FILES:
-        s = Path(src_root) / name
-        if not s.is_file():
+        if (src_root / name).is_file():
+            pairs.append((src_root / name, dst_root / name))
+    for tree in DRIVE_TREES:
+        base = src_root / tree
+        if not base.is_dir():
             continue
-        d = Path(dst_root) / name
-        data = s.read_bytes()
-        if d.is_file() and d.read_bytes() == data:
-            continue
-        atomic_write_bytes(d, data)
-        if d.read_bytes() != data:
-            raise CloneError(f"copy of {name} to {dst_root} does not verify")
-        copied.append(name)
-    if copied:
-        log.info(f"drive-root launchers: copied {', '.join(copied)} to {dst_root}")
-    else:
-        log.info(f"drive-root launchers: {dst_root} already has the source's root files "
-                 "(or the source has none)")
-    return copied
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fn in sorted(filenames):
+                if fn.endswith(SKIP_SUFFIXES):
+                    continue
+                s = Path(dirpath) / fn
+                if s.is_symlink() or not s.is_file():
+                    continue
+                pairs.append((s, dst_root / s.relative_to(src_root)))
+    for s, d in pairs:
+        rel = s.relative_to(src_root).as_posix()
+        try:
+            if d.is_file() and _same_file(s, d):
+                res["skipped"] += 1
+                continue
+            _copy_verified(s, d)
+            res["copied"] += 1
+        except (OSError, CloneError) as e:
+            res["failed"].append(rel)
+            log.error(f"drive files: {rel}: {e}")
+    log.info(f"drive files (root launchers, README.txt, scripts\\, portable tools): "
+             f"copied {res['copied']}, already identical {res['skipped']}, "
+             f"failed {len(res['failed'])} -> {dst_root}")
+    return res
 
 
 def run_cli(a, root: Path, settings: dict, log: Log) -> int:
@@ -882,12 +924,10 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     c = Cloner(plan, settings, log, discard=o.discard)
     code = c.run()
     log.info(summary(plan, plan.items, code))
-    if code == 0:
-        # the target gets the same drive-root launchers (Start Library.bat, ...) and README.txt
-        try:
-            carry_root_files(plan.src_root, plan.dst_root, log)
-        except (OSError, CloneError) as e:
-            log.error(f"drive-root launchers: not copied to {plan.dst_root}: {e}")
+    # own step, whatever the index clone's exit code and whether any index was copied
+    drive = carry_drive_files(plan.src_root, plan.dst_root, log)
+    if drive["failed"] and code == 0:
+        code = 1
     if a.json:
         print(json.dumps([{"source": i.id, "status": i.status, "detail": i.detail,
                            "bytes": i.bytes_copied} for i in plan.items], indent=1))

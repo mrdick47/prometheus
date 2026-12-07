@@ -67,10 +67,21 @@ above are only in the drive root, not duplicated here (`torch seed` and `torch t
 `torch` verbs, so run them through `torch.cmd`). Running a `.ps1` directly, e.g.
 `powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1`, stays available as the advanced way.
 
-*Cloning to another drive* (`torch clone -To I:\`, `index clone`, `clone-drive`) also copies the
-drive-root launchers and `README.txt` from the source drive root to the target drive root once the
-clone succeeds. It does not copy `scripts\`, so the target needs its own `scripts\` for those
-launchers to work.
+*Cloning to another drive* (`torch clone -To I:\`, `index clone`, `clone-drive`, and a chain with
+`-CloneTo`) always runs a separate **drive-files step** whenever a target drive is given. It runs
+whatever the index clone's exit code is and even when no index is copied (an empty plan, or a
+chain with nothing to copy); `--plan` still writes nothing. It copies, from the source drive to the
+target drive:
+
+- the drive-root launchers and `README.txt`;
+- all of `scripts\` (including `lib\` and `prometheus_index`);
+- the installed portable drive tools the launchers and `torch` use: `apps\python`,
+  `apps\kiwix-tools`, `apps\tesseract`, `apps\7zip`.
+
+It is incremental: a target file with the same SHA-256 is skipped, and every copied file is
+verified by SHA-256. Nothing on the target is deleted. `apps\_offline` (the tools store, about
+2 GB) is still carried and seeded by `torch clone` / chain `-SeedTarget` as before. ZIMs, models
+(llamafile) and `config\` are not part of this step.
 
 The front door was called `prom` (`prom.cmd` / `prom.ps1`) until 2026-11-30; it is now `torch`
 with the same verbs and options, and a deploy removes the old names so only one front door exists.
@@ -252,8 +263,9 @@ Rules of thumb:
   a drive set that always travels together.
 - The clone **budget** is I: free space minus `headroom_gb` (25 GiB) unless `budget_gb` is set.
   When the budget runs out, sources earlier in `sources=` win.
-- I: currently has no `scripts\` or `config\`; serve or clone it from J:'s scripts with
-  `-Drive I:\` / `-To I:\`.
+- A clone from J: gives I: the same `scripts\`, drive-root launchers, `README.txt` and installed
+  portable tools (drive-files step above), so I: runs on its own on any PC. I: has no `config\`
+  of its own unless it is copied separately; without it the defaults apply.
 
 Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db + seg-*.vec/.rec) ·
 `models\embed|low|mid|high` · `apps\` portable kiwix/llamafile · `maps\` world OSM tiles + viewer ·
@@ -557,13 +569,15 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 ## Deploying changes to POSEIDON
 
 Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
-`scripts\` only.** `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
+`scripts\` plus exactly five drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
+`Start AI.bat`, `Search.bat` and `README.txt`.** Those five use the same deploy steps as
+`scripts\` (backup, SHA-256 check against the git blob, log). `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
 copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
 `layout=standalone`, `headroom_gb=25` and its source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
 2. List the files to copy, and the files the PR renamed away or deleted, and check both lists:
-   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/`
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those five root files
    (the same rule covers removals: a deploy never deletes outside `J:\scripts`).
 3. Back up all of `J:\scripts` to `J:\run\deploy-backup-<date>-pre-<sha>\` and hash-check the copy.
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file

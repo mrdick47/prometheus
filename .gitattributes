@@ -1,3 +1,4 @@
-# Windows batch launchers are checked out with CRLF line endings.
-*.bat text eol=crlf
-README.txt text eol=crlf
+# Windows batch launchers and the drive README.txt are stored and checked out with CRLF
+# (-text: no conversion anywhere, so raw blobs, git show, archives and deploys all carry CRLF).
+*.bat -text
+README.txt -text

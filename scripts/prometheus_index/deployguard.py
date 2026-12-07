@@ -85,7 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["files"] and len(argv) > 1:
         bad = outside_deploy_set(argv[1:])
         for b in bad:
-            print(f"REFUSED (not in the deploy set, which is scripts/ only): {b}")
+            print(f"REFUSED (not in the deploy set: scripts/ plus the five drive-root files "
+              f"Start Library.bat, Stop Library.bat, Start AI.bat, Search.bat, README.txt): {b}")
         return 1 if bad else 0
     if argv[:1] == ["clone-conf"] and len(argv) == 3:
         why = clone_conf_weakens(Path(argv[1]).read_text(encoding="utf-8"),

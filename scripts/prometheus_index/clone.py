@@ -37,6 +37,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import chatstore
 from .config import Source, _read_ini, discover_sources, source_id
 from .engine import Cancelled, Interrupted, Log, Stopper, control_path, job_path, recover_swap
 from .fsutil import (TMP_SUFFIX, atomic_write_bytes, atomic_write_json, dir_size, fsync_dir,
@@ -91,6 +92,7 @@ class Preset:
     headroom_gb: float = 10.0
     path: str = ""
     models: str = "smallest"   # smallest | none | comma-separated file names/paths under models\
+    chat_data: str = "skip"    # skip | copy-missing (chat history + memory, see carry_chat_data)
 
 
 def load_preset(dst_root: Path, src_root: Path) -> Preset:
@@ -108,7 +110,8 @@ def load_preset(dst_root: Path, src_root: Path) -> Preset:
                 budget_gb=float(c.get("budget_gb") or 0),
                 headroom_gb=float(c.get("headroom_gb") or 10),
                 path=str(f),
-                models=(c.get("models") or "smallest").strip())
+                models=(c.get("models") or "smallest").strip(),
+                chat_data=(c.get("chat_data") or "skip").strip().lower())
     return Preset()
 
 
@@ -1177,6 +1180,69 @@ def carry_drive_files(src_root: Path, dst_root: Path, log: Log) -> dict:
     return res
 
 
+CHAT_DATA_MODES = ("skip", "copy-missing")
+
+
+def _drive_conf(root: Path) -> dict:
+    """KEY=VALUE pairs of a drive's config/prometheus.conf (for CHAT_DATA_DIR)."""
+    conf = {}
+    f = Path(root) / "config" / "prometheus.conf"
+    try:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return conf
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            conf[key.strip()] = value.strip()
+    return conf
+
+
+def carry_chat_data(src_root: Path, dst_root: Path, mode: str, log: Log) -> dict:
+    """Chat history and memory (data/chat) are per-drive user data.
+
+    skip (default, also when clone.conf has no chat_data key): nothing is read or written;
+    the target keeps its own history and memory. copy-missing: chats and memory.json the
+    target does not have yet are copied (SHA-256 verified); a file that already exists on the
+    target is never overwritten and nothing on the target is ever deleted.
+    """
+    res = {"mode": mode, "copied": 0, "kept": 0, "failed": []}
+    if mode not in CHAT_DATA_MODES:
+        log.warn(f"chat data: unknown chat_data={mode!r} in clone.conf; not copied "
+                 f"(use {' or '.join(CHAT_DATA_MODES)})")
+        res["mode"] = "skip"
+        return res
+    if mode == "skip":
+        log.info("chat data (history, memory): per-drive, not copied (chat_data=skip)")
+        return res
+    src = chatstore.data_dir(src_root, _drive_conf(src_root))
+    dst = chatstore.data_dir(dst_root, _drive_conf(dst_root))
+    pairs = []
+    if (src / chatstore.MEMORY_FILE).is_file():
+        pairs.append((src / chatstore.MEMORY_FILE, dst / chatstore.MEMORY_FILE))
+    hist = src / chatstore.HISTORY_DIR
+    if hist.is_dir():
+        for f in sorted(hist.iterdir()):
+            if f.is_file() and not f.is_symlink() and chatstore.is_store_file(f.name) \
+                    and f.name != chatstore.MEMORY_FILE:
+                pairs.append((f, dst / chatstore.HISTORY_DIR / f.name))
+    for s, d in pairs:
+        rel = s.relative_to(src).as_posix()
+        try:
+            if d.exists():
+                res["kept"] += 1   # the target's own file wins, always
+                continue
+            _copy_verified(s, d)
+            res["copied"] += 1
+        except (OSError, CloneError) as e:
+            res["failed"].append(rel)
+            log.error(f"chat data: {rel}: {e}")
+    log.info(f"chat data (history, memory; chat_data=copy-missing): copied {res['copied']}, "
+             f"kept target's own {res['kept']}, failed {len(res['failed'])} -> {dst}")
+    return res
+
+
 def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     if not a.to:
         print("usage: index clone --to <target drive root> [--from <source drive root>] "
@@ -1206,9 +1272,15 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
                               "reason": plan.models.reason, "units": plan.models.units,
                               "files": plan.models.files, "companions": plan.models.companions,
                               "cost": plan.models.cost, "remaining": plan.models.remaining,
-                              "warnings": plan.models.warnings}}, indent=1))
+                              "warnings": plan.models.warnings},
+                          "chat_data": load_preset(plan.dst_root, plan.src_root).chat_data},
+                         indent=1))
         return 0
     log.info("clone plan:\n" + format_plan(plan))
+    chat_mode = load_preset(plan.dst_root, plan.src_root).chat_data
+    log.info(f"chat data (history, memory): chat_data={chat_mode}"
+             + (" (per-drive, not copied)" if chat_mode == "skip" else
+                " (copies only chats and memory the target lacks; never overwrites)"))
     if o.plan_only:
         log.info("plan only (--plan): nothing was written")
         return 0
@@ -1220,6 +1292,9 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     if drive["failed"] and code == 0:
         code = 1
     carry_models(plan.src_root, plan.dst_root, plan.models, log)   # warnings only
+    chat = carry_chat_data(plan.src_root, plan.dst_root, chat_mode, log)
+    if chat["failed"] and code == 0:
+        code = 1
     if a.json:
         print(json.dumps([{"source": i.id, "status": i.status, "detail": i.detail,
                            "bytes": i.bytes_copied} for i in plan.items], indent=1))

@@ -4,7 +4,8 @@
         exit 0 when every path is inside the deploy set (scripts/ plus the six drive-root
         files "Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat",
         "Search.bat", "README.txt", by exact name), else 1 and the offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
-        is never deployed: drive configs are changed on purpose, one key at a time.
+        is never deployed: drive configs are changed on purpose, one key at a time. data/
+        (chat history and memory) and run/ are never deployed either.
         Run it on the files a deploy deletes too (renamed away or removed in the PR): the
         same rule applies, so a deploy never deletes anything outside scripts/.
     python -m prometheus_index.deployguard clone-conf <deployed clone.conf> <candidate>
@@ -27,7 +28,9 @@ DEPLOY_ROOTS = ("scripts/",)
 # the six drive-root files, by exact name (double-click launchers + plain README.txt)
 DEPLOY_ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat",
                      "Search.bat", "README.txt")
-NEVER_DEPLOY = ("config/",)
+# config/ is changed on purpose per drive; data/ is the drive's own user data (chat history
+# and memory, CHAT_DATA_DIR) and run/ its runtime state: a deploy never writes either.
+NEVER_DEPLOY = ("config/", "data/", "run/")
 DEFAULT_HEADROOM_GB = 10.0   # clone.load_preset's default when the key is missing
 
 

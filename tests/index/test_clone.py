@@ -830,8 +830,10 @@ DRIVE_FILES_EXPECTED = (
 )
 DRIVE_FILES_EXCLUDED = (
     "scripts/prometheus_index/__pycache__/cli.cpython-310.pyc",
-    "apps/_offline/python/python.zip", "models/mid/model.llamafile",
+    "apps/_offline/python/python.zip",
 )
+# models\mid\model.llamafile is not a drive file, but the default models=smallest model step
+# now copies it (see test_clone_models.py).
 
 
 def test_clone_carries_root_files_scripts_and_tools_with_empty_plan(pair, monkeypatch, capsys):
@@ -857,10 +859,12 @@ def test_clone_carries_root_files_scripts_and_tools_with_empty_plan(pair, monkey
     out = capsys.readouterr().out
     assert "drive files" in out and "failed 0" in out
 
+    assert (i / "models/mid/model.llamafile").read_bytes() == b"large model"   # models=smallest
     # rerun: everything identical -> nothing copied
     assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0"]) == 0
     out = capsys.readouterr().out
     assert "copied 0," in out
+    assert "models: mid/model.llamafile already identical on target" in out
 
 
 def test_clone_carries_drive_files_when_index_clone_fails(pair, monkeypatch):

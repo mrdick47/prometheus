@@ -342,6 +342,21 @@ not on I:). Deploys never copy `config\`: the drive file changes in its own appr
 ([Changing a drive's clone.conf](#changing-a-drives-cloneconf)). One-off overrides:
 `index.ps1 clone --headroom-gb N --layout X` (not via `torch clone`).
 
+**Models (`models=` in `clone.conf`).** After the index clone, the clone copies models from the
+source `models\` in a separate step. `models=smallest` (the default, also when the key is
+missing) picks the single smallest model on the source: an embedding model directory
+`models\embed\<name>\`, a `.llamafile` or a `.gguf` in `models\low|mid|high\`. It also copies what
+Start AI needs to load it: the whole embedding-model directory (`embed.json`, `model.onnx`,
+`tokenizer.json`, needed by RAG search, which `Start AI.bat` starts), an `mmproj` next to a
+`.gguf`, and, for a `.gguf` with no `.llamafile`, the llamafile runtime in `apps\`. `models=none`
+copies no models. A comma-separated list of file names or paths under `models\` (for example
+`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. The model counts
+toward the clone budget after the planned indexes; if it does not fit, the clone logs a warning
+and skips it, and the clone's exit code does not change. Every model file is checked by SHA-256,
+and a target that already has an identical copy is skipped. `--plan` shows the model and writes
+nothing. A `models=` key does not change the deployed `J:\config\clone.conf` until its own
+approved config change.
+
 Copies are checksummed and resumable; re-run the same command after an interruption. A changed
 index (new extractor, cap, chunks, bytes or errors) is re-copied. ZIMs are copied only with
 `--with-content`. A source not listed in `sources=` is never cloned.

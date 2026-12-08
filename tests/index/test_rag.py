@@ -347,3 +347,92 @@ def test_history_cleaning_and_follow_up_retrieval_text():
     assert rag.retrieval_text("how do I build a solar oven from cardboard", hist) == \
         "how do I build a solar oven from cardboard"
     assert rag.retrieval_text("short", []) == "short"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("<think>plan</think>Answer [1].", "Answer [1]."),
+    ("<THINK>\nplan\n</Think>\n\nAnswer.", "Answer."),
+    ("Answer [1]. <think>half a thought", "Answer [1]."),         # unterminated
+    ("plan from a prefilled template</think>\n\nAnswer.", "Answer."),   # stray leading </think>
+    ("a<think>x</think>b<think>y</think>c", "abc"),
+    ("<think>only reasoning", ""),
+    ("plain answer", "plain answer"),
+])
+def test_strip_thinking(raw, expected):
+    assert rag.strip_thinking(raw) == expected
+
+
+class ThinkingLlm(FakeLlm):
+    """Stand-in whose answers carry reasoning, as a template-prefilled Qwen3.5 would send."""
+    reply = "secret plan</think>\n\nGamma facts [1]."
+
+    def do_POST(self):
+        FakeLlm.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self._json(200, {"choices": [{"message": {"content": ThinkingLlm.reply}}]})
+
+
+def test_reasoning_reaches_neither_the_answer_nor_the_history(env, two):
+    FakeLlm.seen.clear()
+    llm, llm_base = serve(ThinkingLlm)
+    r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+    srv, base = serve(rag.make_handler(r))
+    try:
+        ThinkingLlm.reply = "secret plan</think>\n\nGamma facts [1]."
+        code, res = post_json(base + "/ask", {"q": "gamma fact", "k": 2})
+        assert code == 200 and res["answer"] == "Gamma facts [1]."
+        assert "secret plan" not in json.dumps(res)
+        # the request asks the template not to think by default
+        assert FakeLlm.seen[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        # an old assistant turn that still carries reasoning is cleaned before it is sent back
+        history = [{"role": "user", "content": "gamma fact"},
+                   {"role": "assistant", "content": "<think>old secret</think>Gamma facts [1]."},
+                   {"role": "assistant", "content": "<think>nothing but reasoning"}]
+        code, res = post_json(base + "/ask", {"q": "and beta?", "k": 2, "history": history})
+        assert code == 200
+        sent = json.dumps(FakeLlm.seen[-1]["messages"])
+        assert "old secret" not in sent and "nothing but reasoning" not in sent
+        assert [m["role"] for m in FakeLlm.seen[-1]["messages"]] == ["system", "user", "assistant", "user"]
+        # a reply that is only reasoning is an error, not an empty answer
+        ThinkingLlm.reply = "<think>no final answer"
+        code, res = post_json(base + "/ask", {"q": "gamma fact", "k": 2})
+        assert code == 502 and "answer" not in res
+    finally:
+        srv.shutdown(); llm.shutdown()
+
+
+def raw_request(base, method, path, headers, body=b""):
+    import http.client
+    c = http.client.HTTPConnection(base.split("//")[1], timeout=10)
+    c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers.items():
+        c.putheader(k, v)
+    c.putheader("Content-Length", str(len(body)))
+    c.endheaders(body)
+    resp = c.getresponse()
+    out = resp.status, resp.read()
+    c.close()
+    return out
+
+
+def test_post_requires_json_content_type_and_a_local_host_header(env, two):
+    llm, llm_base = serve(ThinkingLlm)
+    r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+    srv, base = serve(rag.make_handler(r))
+    port = base.rsplit(":", 1)[1]
+    body = json.dumps({"q": "gamma fact", "k": 2}).encode()
+    ok = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
+    try:
+        ThinkingLlm.reply = "Gamma facts [1]."
+        assert raw_request(base, "POST", "/ask", ok, body)[0] == 200
+        for host in ("localhost", f"localhost:{port}", "127.0.0.1", f"[::1]:{port}"):
+            assert raw_request(base, "POST", "/ask", dict(ok, Host=host), body)[0] == 200, host
+        assert raw_request(base, "POST", "/ask", dict(ok, **{"Content-Type": "application/json; charset=utf-8"}), body)[0] == 200
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            assert raw_request(base, "POST", "/ask", dict(ok, **{"Content-Type": ctype}), body)[0] == 415, ctype
+        assert raw_request(base, "POST", "/ask", {"Host": f"127.0.0.1:{port}"}, body)[0] == 415   # none
+        for host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "192.168.1.20:8082"):
+            assert raw_request(base, "POST", "/ask", dict(ok, Host=host), body)[0] == 403, host
+            assert raw_request(base, "GET", "/health", {"Host": host})[0] == 403, host
+        assert raw_request(base, "GET", "/health", {"Host": f"localhost:{port}"})[0] == 200
+    finally:
+        srv.shutdown(); llm.shutdown()

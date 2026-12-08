@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -56,6 +57,23 @@ CHAT_PAGE = Path(__file__).with_name("chat_page.html")
 MAX_POST_BYTES = 64 * 1024
 MAX_HISTORY_TURNS = 6
 MAX_TURN_CHARS = 2000
+ALLOWED_HOSTS = ("localhost", "127.0.0.1", "[::1]")   # Host header values (any port) we answer
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def strip_thinking(text: str) -> str:
+    """Remove model reasoning from text: <think>...</think> blocks, an unterminated <think>
+    (everything after it), and a stray </think> (everything before it: the chat template had
+    already opened the think block). The one place that decides what counts as reasoning."""
+    text = _THINK_BLOCK.sub("", text)
+    start = text.lower().find("<think>")
+    if start >= 0:
+        text = text[:start]
+    end = text.lower().rfind("</think>")
+    if end >= 0:
+        text = text[end + len("</think>"):]
+    return text.strip()
 SHORT_FOLLOW_UP_WORDS = 4     # "and for children?" needs the previous question for retrieval
 
 LLM_UP = "up"
@@ -94,8 +112,13 @@ def clean_history(raw) -> list[dict]:
         if not isinstance(item, dict):
             continue
         role, content = item.get("role"), item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            turns.append({"role": role, "content": content.strip()[:MAX_TURN_CHARS]})
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        if role == "assistant":
+            content = strip_thinking(content)   # never feed old reasoning back to the model
+        content = content.strip()
+        if content:
+            turns.append({"role": role, "content": content[:MAX_TURN_CHARS]})
     return turns[-MAX_HISTORY_TURNS:]
 
 
@@ -117,7 +140,7 @@ def read_pid(path: Path | None) -> int | None:
 class Rag:
     def __init__(self, sources, emb, kiwix_base: str | None = None, llm_url: str | None = None,
                  llm_timeout: float = 120.0, llamafile_pid_files: list[Path] | None = None,
-                 tier_state_files: list[Path] | None = None):
+                 tier_state_files: list[Path] | None = None, enable_thinking: bool = False):
         seen, self.sources = set(), []
         for s in sources:   # same id on two drives (J: and its I: clone): first drive wins
             if s.reason or s.id in seen or not (s.index_dir / "state.db").is_file():
@@ -130,6 +153,7 @@ class Rag:
         self.llm_timeout = llm_timeout
         self.llamafile_pid_files = list(llamafile_pid_files or [])
         self.tier_state_files = list(tier_state_files or [])
+        self.enable_thinking = enable_thinking   # asked of the model; answers are stripped anyway
         self.lock = threading.Lock()   # one search at a time: the scan is memory-bound anyway
 
     def tier_state(self) -> dict:
@@ -225,15 +249,18 @@ class Rag:
         messages = [{"role": "system", "content": PROMPT + (FOLLOW_UP_PROMPT if history else "")}]
         messages += history
         messages.append({"role": "user", "content": f"Excerpts:\n{ctx}\n\nQuestion: {q}"})
-        body = json.dumps({"model": "local", "temperature": 0.2, "messages": messages}).encode()
+        body = json.dumps({"model": "local", "temperature": 0.2, "messages": messages,
+                           "chat_template_kwargs": {"enable_thinking": self.enable_thinking}}).encode()
         req = urllib.request.Request(self.llm_url.rstrip("/") + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=self.llm_timeout) as r:
                 resp = json.loads(r.read().decode("utf-8"))
-            answer = resp["choices"][0]["message"]["content"]
+            answer = strip_thinking(resp["choices"][0]["message"]["content"])
         except Exception as e:
             return 502, {"error": f"LLM call failed: {type(e).__name__}: {e}", "sources": hits}
+        if not answer:
+            return 502, {"error": "the model returned no answer (only reasoning)", "sources": hits}
         return 200, {"answer": answer, "sources": hits}
 
 
@@ -276,11 +303,20 @@ def make_handler(rag: Rag, default_k: int = 5):
             except OSError as e:
                 return self._send(500, {"error": f"chat page missing: {type(e).__name__}: {e}"})
 
+        def _host_ok(self) -> bool:
+            """Host header must be localhost, 127.0.0.1 or [::1] (optional port): a web page on
+            another site that rebinds its DNS name to this computer is refused."""
+            host = (self.headers.get("Host") or "").strip().lower()
+            name = host.rsplit(":", 1)[0] if not host.endswith("]") and ":" in host else host
+            return name in ALLOWED_HOSTS
+
         @staticmethod
         def _k(raw, default: int) -> int:
             return max(1, min(50, int(raw if raw is not None else default)))
 
         def do_GET(self):
+            if not self._host_ok():
+                return self._send(403, {"error": "unexpected Host header (use localhost or 127.0.0.1)"})
             u = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(u.query)
             q = (qs.get("q") or [""])[0].strip()
@@ -315,9 +351,14 @@ def make_handler(rag: Rag, default_k: int = 5):
 
         def do_POST(self):
             """POST /ask with JSON {"q", "k"?, "history"?, "source"?} (used by the chat page)."""
+            if not self._host_ok():
+                return self._send(403, {"error": "unexpected Host header (use localhost or 127.0.0.1)"})
             u = urllib.parse.urlparse(self.path)
             if u.path != "/ask":
                 return self._send(404, {"error": "unknown path", "paths": ["POST /ask"]})
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._send(415, {"error": "Content-Type must be application/json"})
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:

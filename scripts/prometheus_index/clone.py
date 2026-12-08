@@ -431,7 +431,9 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
 #   smallest (default)  the single smallest model in the source models\ (embedding model
 #                       directory, .llamafile or .gguf), plus what loads it
 #   none                copy no models
-#   name1, name2, ...   explicit files or embedding-model directories under models\
+#   all                 every model in the source models\ (embedding models and tier models)
+#   name1, name2, ...   explicit files or embedding-model directories under models\; a tier
+#                       folder name (low, high, mid) means every model in models\<tier>\
 # A model is fitted into the budget left after the index plan. It never excludes an index,
 # and a model problem (missing, does not fit, copy error) is a warning, never a clone failure.
 MODEL_WEIGHT_SUFFIXES = (".llamafile", ".llamafile.exe", ".gguf", ".onnx", ".safetensors", ".bin")
@@ -556,6 +558,13 @@ def _explicit_units(src_root: Path, names: list[str], units: list[ModelUnit],
             continue
         hit = [u for u in units if u.name.lower() == n.lower()
                or Path(u.name).name.lower() == n.lower()]
+        if not hit and "/" not in n and (base / n).is_dir():
+            # a tier folder (models=low,high): every model inside models\<tier>\
+            prefix = n.lower() + "/"
+            hit = [u for u in units if u.name.lower().startswith(prefix)]
+            if not hit:
+                mp.warnings.append(f"models={raw}: no model in {base / n}")
+                continue
         if not hit:
             f = base / n
             if f.is_file():   # an explicit companion-type file (e.g. tokenizer.json)
@@ -577,7 +586,13 @@ def plan_models(src_root: Path, dst_root: Path, preset: Preset, plan: Plan) -> M
         mp.reason = "models=none"
         return mp
     units = model_units(src_root)
-    if setting.lower() == "smallest":
+    if setting.lower() == "all":
+        if not units:
+            mp.action = "skip"
+            mp.reason = "no model in the source models\\"
+            return mp
+        chosen = list(units)
+    elif setting.lower() == "smallest":
         if not units:
             mp.action = "skip"
             mp.reason = "no model in the source models\\"
@@ -628,6 +643,25 @@ def format_models(mp: ModelPlan) -> list[str]:
     return lines
 
 
+def _check_pinned(copy: Path, rel: str, log: Log) -> None:
+    """A copied file that scripts/models.manifest pins must match its size and sha256 (a warning
+    only: the clone already verified the copy against its source; this says the source itself
+    is not the pinned file, e.g. a truncated or different download)."""
+    from . import models
+    try:
+        entry = models.lookup(models.load_manifest(), rel)
+    except (OSError, ValueError):
+        return    # no readable manifest: nothing is pinned
+    if entry is None:
+        return
+    why = models.check_file(copy, entry)
+    if why:
+        log.warn(f"models: {rel}: {why} (scripts/models.manifest); the copy is kept, "
+                 f"re-download it with `torch models fetch`")
+    else:
+        log.info(f"models: {rel}: sha256 matches scripts/models.manifest")
+
+
 def carry_models(src_root: Path, dst_root: Path, mp: ModelPlan | None, log: Log) -> None:
     """Copy the planned model files, SHA-256 verified, skipping identical target copies.
     Warnings only: never changes the clone's exit code."""
@@ -655,6 +689,7 @@ def carry_models(src_root: Path, dst_root: Path, mp: ModelPlan | None, log: Log)
                 continue
             _copy_verified(s, d)
             copied += 1
+            _check_pinned(d, f, log)
         except (OSError, CloneError) as e:
             failed.append(f)
             log.warn(f"models: {f}: {e}; skipped (the clone continues)")
@@ -1071,7 +1106,8 @@ def summary(plan: Plan, items: list[Item], code: int) -> str:
 
 
 # Double-click launchers and the plain README in the drive root (repo root == drive root).
-ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt")
+ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat", "Search.bat",
+              "README.txt")
 # What the target needs to run the launchers and torch on its own: the whole scripts\ tree and the
 # installed portable drive tools (tools-manifest "dir": apps/python, apps/kiwix-tools,
 # apps/tesseract, apps/7zip). apps\_offline is carried + seeded by `torch clone` / chain

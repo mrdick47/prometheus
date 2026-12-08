@@ -196,8 +196,243 @@ def test_ai_server_never_binds_a_non_loopback_address(capsys):
     import inspect
     assert '"--host", default="127.0.0.1"' in inspect.getsource(rag.main)
     torch = (Path(__file__).resolve().parents[2] / "scripts" / "torch.ps1").read_text()
-    ai = torch[torch.index("function Invoke-Ai("):torch.index("# ---- dispatch")]
+    ai = torch[torch.index("function Test-PortOpen("):torch.index("# ---- dispatch")]   # incl. Start-AiTierModel
     assert "'prometheus_index.rag', '--host', '127.0.0.1'" in ai
     assert "prometheus_index.rag --host 127.0.0.1 --port $port" in ai
     assert "$env:PROMETHEUS_BIND = '127.0.0.1'" in ai
     assert not re.search(r"--host'?,?\s*\$", ai)                   # no variable host anywhere
+
+
+def get_raw(url, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def post_json(url, obj):
+    code, _, body = get_raw(url, json.dumps(obj).encode(), {"Content-Type": "application/json"})
+    return code, json.loads(body)
+
+
+class FakeLlm(BaseHTTPRequestHandler):
+    """OpenAI-compatible stand-in for llamafile; records each chat request body."""
+    ready = True
+    seen: list = []
+
+    def log_message(self, *a): pass
+
+    def _json(self, code, obj):
+        d = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(d))); self.end_headers()
+        self.wfile.write(d)
+
+    def do_GET(self):
+        self._json(200 if self.ready else 503, {"data": [{"id": "local"}]})
+
+    def do_POST(self):
+        FakeLlm.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self._json(200, {"choices": [{"message": {"content": "Gamma facts [1]."}}]})
+
+
+def test_root_serves_chat_page_and_health_moves_to_health(env, two):
+    r = rag.Rag(list(two), env.emb, llm_url="http://127.0.0.1:9")
+    srv, base = serve(rag.make_handler(r))
+    try:
+        for path in ("/", "/index.html"):
+            code, headers, body = get_raw(base + path)
+            assert code == 200 and headers["Content-Type"].startswith("text/html"), path
+            html = body.decode("utf-8")
+            assert "<!DOCTYPE html>" in html and 'id="ask-form"' in html and 'id="question"' in html
+            assert "AI model is still starting" in html and "No AI model found" in html
+            assert 'data-theme="dark"' in html                       # dark by default
+            assert not re.search(r'(src|href)="https?://', html)     # self-contained: no external assets
+            assert "innerHTML" not in html                           # model/source text via textContent
+        code, headers, body = get_raw(base + "/health")
+        assert code == 200 and headers["Content-Type"].startswith("application/json")
+        h = json.loads(body)
+        assert h["ok"] and h["sources"] == 2 and h["llm"] is False and h["llm_state"] == "missing"
+    finally:
+        srv.shutdown()
+
+
+def test_chat_page_uses_dark_material_theme_without_blue():
+    html = rag.CHAT_PAGE.read_text(encoding="utf-8")
+    assert "--primary: #e53935" in html                  # red accent
+    assert "border-radius: 16px" in html                 # rounded cards
+    assert "system-ui" in html                           # system font stack (no web fonts)
+    assert "prefers-color-scheme" in html                # light palette available, dark stays default
+    assert 'localStorage.getItem(\'prometheus-chat-theme\')' in html
+    # crude blue check: no CSS colour named blue and no hex with a dominant blue channel
+    css_values = re.sub(r"/\*.*?\*/", "", html, flags=re.S)       # comments may say "no blue"
+    assert not re.search(r"\b(blue|navy|azure|dodgerblue|royalblue)\b", css_values, re.I)
+    for hex_colour in re.findall(r"#([0-9a-fA-F]{6})\b", html):
+        r_, g_, b_ = (int(hex_colour[i:i + 2], 16) for i in (0, 2, 4))
+        assert not (b_ > r_ + 24 and b_ > g_ + 24), f"bluish colour #{hex_colour}"
+
+
+def test_llm_state_loading_when_llamafile_process_runs_but_is_not_ready(env, two, tmp_path):
+    import os
+    import socket
+    FakeLlm.ready = False
+    llm, llm_base = serve(FakeLlm)
+    dead_pid = tmp_path / "llamafile.pid"
+    try:
+        # port open, /v1/models not ready -> loading
+        r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+        assert r.llm_state() == "loading"
+        # pid file of a live process, nothing listening -> loading
+        closed = socket.socket(); closed.bind(("127.0.0.1", 0)); port = closed.getsockname()[1]; closed.close()
+        live_pid = tmp_path / "live.pid"
+        live_pid.write_text(f"{os.getpid()}\r\n")
+        r = rag.Rag(list(two), env.emb, llm_url=f"http://127.0.0.1:{port}", llamafile_pid_files=[dead_pid, live_pid])
+        assert r.llm_state() == "loading"
+        code, res = r.ask("gamma")
+        assert code == 503 and res["llm_state"] == "loading" and "still starting" in res["error"]
+        # stale pid (not running) and nothing listening -> missing
+        dead_pid.write_text("999999999")
+        r = rag.Rag(list(two), env.emb, llm_url=f"http://127.0.0.1:{port}", llamafile_pid_files=[dead_pid])
+        assert r.llm_state() == "missing"
+        FakeLlm.ready = True
+        r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+        assert r.llm_state() == "up" and r.info()["llm"] is True
+    finally:
+        FakeLlm.ready = True
+        llm.shutdown()
+
+
+def test_post_ask_sends_recent_history_for_follow_ups(env, two):
+    FakeLlm.seen.clear()
+    llm, llm_base = serve(FakeLlm)
+    r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+    srv, base = serve(rag.make_handler(r))
+    try:
+        history = [{"role": "user", "content": "gamma fact"},
+                   {"role": "assistant", "content": "Gamma facts [1]."},
+                   {"role": "system", "content": "ignored"}, "junk"]
+        code, res = post_json(base + "/ask", {"q": "and beta?", "k": 2, "history": history})
+        assert code == 200 and res["answer"] == "Gamma facts [1]." and res["query"] == "and beta?"
+        msgs = FakeLlm.seen[-1]["messages"]
+        assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+        assert msgs[1]["content"] == "gamma fact" and "Question: and beta?" in msgs[3]["content"]
+        assert post_json(base + "/ask", {"q": "  "})[0] == 400
+        assert post_json(base + "/query", {"q": "x"})[0] == 404
+        code, _, body = get_raw(base + "/ask", b"not json", {"Content-Type": "application/json"})
+        assert code == 400
+    finally:
+        srv.shutdown(); llm.shutdown()
+
+
+def test_post_ask_reports_llm_state_when_no_model(env, two):
+    r = rag.Rag(list(two), env.emb, llm_url="http://127.0.0.1:9")
+    srv, base = serve(rag.make_handler(r))
+    try:
+        code, res = post_json(base + "/ask", {"q": "alpha"})
+        assert code == 503 and res["llm_state"] == "missing"
+        code, res = get(base + "/ask?q=alpha")
+        assert code == 503 and res["llm_state"] == "missing"
+    finally:
+        srv.shutdown()
+
+
+def test_history_cleaning_and_follow_up_retrieval_text():
+    raw = [{"role": "user", "content": f"q{i}"} for i in range(10)]
+    cleaned = rag.clean_history(raw)
+    assert len(cleaned) == rag.MAX_HISTORY_TURNS and cleaned[-1]["content"] == "q9"
+    assert rag.clean_history("nope") == []
+    hist = [{"role": "user", "content": "how to purify water"}, {"role": "assistant", "content": "boil"}]
+    assert rag.retrieval_text("and for children?", hist) == "how to purify water and for children?"
+    assert rag.retrieval_text("how do I build a solar oven from cardboard", hist) == \
+        "how do I build a solar oven from cardboard"
+    assert rag.retrieval_text("short", []) == "short"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("<think>plan</think>Answer [1].", "Answer [1]."),
+    ("<THINK>\nplan\n</Think>\n\nAnswer.", "Answer."),
+    ("Answer [1]. <think>half a thought", "Answer [1]."),         # unterminated
+    ("plan from a prefilled template</think>\n\nAnswer.", "Answer."),   # stray leading </think>
+    ("a<think>x</think>b<think>y</think>c", "abc"),
+    ("<think>only reasoning", ""),
+    ("plain answer", "plain answer"),
+])
+def test_strip_thinking(raw, expected):
+    assert rag.strip_thinking(raw) == expected
+
+
+class ThinkingLlm(FakeLlm):
+    """Stand-in whose answers carry reasoning, as a template-prefilled Qwen3.5 would send."""
+    reply = "secret plan</think>\n\nGamma facts [1]."
+
+    def do_POST(self):
+        FakeLlm.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self._json(200, {"choices": [{"message": {"content": ThinkingLlm.reply}}]})
+
+
+def test_reasoning_reaches_neither_the_answer_nor_the_history(env, two):
+    FakeLlm.seen.clear()
+    llm, llm_base = serve(ThinkingLlm)
+    r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+    srv, base = serve(rag.make_handler(r))
+    try:
+        ThinkingLlm.reply = "secret plan</think>\n\nGamma facts [1]."
+        code, res = post_json(base + "/ask", {"q": "gamma fact", "k": 2})
+        assert code == 200 and res["answer"] == "Gamma facts [1]."
+        assert "secret plan" not in json.dumps(res)
+        # the request asks the template not to think by default
+        assert FakeLlm.seen[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+        # an old assistant turn that still carries reasoning is cleaned before it is sent back
+        history = [{"role": "user", "content": "gamma fact"},
+                   {"role": "assistant", "content": "<think>old secret</think>Gamma facts [1]."},
+                   {"role": "assistant", "content": "<think>nothing but reasoning"}]
+        code, res = post_json(base + "/ask", {"q": "and beta?", "k": 2, "history": history})
+        assert code == 200
+        sent = json.dumps(FakeLlm.seen[-1]["messages"])
+        assert "old secret" not in sent and "nothing but reasoning" not in sent
+        assert [m["role"] for m in FakeLlm.seen[-1]["messages"]] == ["system", "user", "assistant", "user"]
+        # a reply that is only reasoning is an error, not an empty answer
+        ThinkingLlm.reply = "<think>no final answer"
+        code, res = post_json(base + "/ask", {"q": "gamma fact", "k": 2})
+        assert code == 502 and "answer" not in res
+    finally:
+        srv.shutdown(); llm.shutdown()
+
+
+def raw_request(base, method, path, headers, body=b""):
+    import http.client
+    c = http.client.HTTPConnection(base.split("//")[1], timeout=10)
+    c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers.items():
+        c.putheader(k, v)
+    c.putheader("Content-Length", str(len(body)))
+    c.endheaders(body)
+    resp = c.getresponse()
+    out = resp.status, resp.read()
+    c.close()
+    return out
+
+
+def test_post_requires_json_content_type_and_a_local_host_header(env, two):
+    llm, llm_base = serve(ThinkingLlm)
+    r = rag.Rag(list(two), env.emb, llm_url=llm_base)
+    srv, base = serve(rag.make_handler(r))
+    port = base.rsplit(":", 1)[1]
+    body = json.dumps({"q": "gamma fact", "k": 2}).encode()
+    ok = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
+    try:
+        ThinkingLlm.reply = "Gamma facts [1]."
+        assert raw_request(base, "POST", "/ask", ok, body)[0] == 200
+        for host in ("localhost", f"localhost:{port}", "127.0.0.1", f"[::1]:{port}"):
+            assert raw_request(base, "POST", "/ask", dict(ok, Host=host), body)[0] == 200, host
+        assert raw_request(base, "POST", "/ask", dict(ok, **{"Content-Type": "application/json; charset=utf-8"}), body)[0] == 200
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            assert raw_request(base, "POST", "/ask", dict(ok, **{"Content-Type": ctype}), body)[0] == 415, ctype
+        assert raw_request(base, "POST", "/ask", {"Host": f"127.0.0.1:{port}"}, body)[0] == 415   # none
+        for host in ("evil.example", f"evil.example:{port}", "127.0.0.1.evil.example", "192.168.1.20:8082"):
+            assert raw_request(base, "POST", "/ask", dict(ok, Host=host), body)[0] == 403, host
+            assert raw_request(base, "GET", "/health", {"Host": host})[0] == 403, host
+        assert raw_request(base, "GET", "/health", {"Host": f"localhost:{port}"})[0] == 200
+    finally:
+        srv.shutdown(); llm.shutdown()

@@ -51,7 +51,8 @@ drive, with a short plain-text `README.txt`:
 | --- | --- | --- |
 | `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
 | `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
-| `Start AI.bat` | Start the RAG search API -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start` |
+| `Start AI.bat` | Start the AI chat (chat server, plus the llamafile model of the automatically chosen tier when double-clicked) and open the library chat page -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start -Tier auto` |
+| `Stop AI.bat` | Stop the AI chat server and the llamafile model (the library keeps running) | `scripts\torch.ps1 ai stop` |
 | `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
 | `README.txt` | This short guide, in plain text | |
 
@@ -289,6 +290,7 @@ Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db +
 | `torch kiwix start\|stop\|status [-Drive J:\|I:\] [-Port 8080] [-Lan]` | The library web server |
 | `torch kiwix firewall add\|remove\|status` | The one LAN rule: TCP 8080, Private, LocalSubnet (see [LAN access](#lan-access)) |
 | `torch ai start\|stop\|status\|query\|serve` | RAG search API on 8082 (+ llamafile with `-Tier`) |
+| `torch models fetch\|verify` | Pinned AI model files in [`scripts/models.manifest`](scripts/models.manifest): download the missing ones (online, hash-checked), or Get-FileHash every present one (see [models/README.md](models/README.md)) |
 | `torch remove <src> [--yes]`, `torch fetch-model` | Delete one index; download the embedding model |
 
 Every index verb takes the same arguments as `scripts\index.ps1` (and `python -m prometheus_index`);
@@ -350,7 +352,9 @@ Start AI needs to load it: the whole embedding-model directory (`embed.json`, `m
 `tokenizer.json`, needed by RAG search, which `Start AI.bat` starts), an `mmproj` next to a
 `.gguf`, and, for a `.gguf` with no `.llamafile`, the llamafile runtime in `apps\`. `models=none`
 copies no models. A comma-separated list of file names or paths under `models\` (for example
-`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. The model counts
+`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. A tier folder
+name in that list (`models=low,mid,high`) means every model in `models\<tier>\`, and `models=all`
+copies every model on the source (the embedding models and all tier models). The model counts
 toward the clone budget after the planned indexes; if it does not fit, the clone logs a warning
 and skips it, and the clone's exit code does not change. Every model file is checked by SHA-256,
 and a target that already has an identical copy is skipped. `--plan` shows the model and writes
@@ -561,7 +565,7 @@ torch kiwix firewall remove     # delete it (elevated); already gone = nothing c
 ## Local AI (RAG and llamafile)
 
 ```powershell
-torch ai start                       # RAG search API on http://127.0.0.1:8082/ (J: indexes)
+torch ai start                       # library chat page + JSON API on http://127.0.0.1:8082/ (J: indexes)
 torch ai start -Drive I:\          # also search I: sources that J: lacks (same source: J: copy wins)
 torch ai status
 torch ai query "how to set a broken leg" -K 5 -Source wikipedia_en_medicine_maxi,armypubs_en_all
@@ -570,8 +574,37 @@ torch ai stop
 torch ai serve                       # run the RAG server in this window (debugging)
 ```
 
-HTTP API (JSON): `/health`, `/sources`, `/query?q=TEXT&k=5&source=a,b` (top chunks with score,
-source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` (retrieves, then asks the local LLM on
+**Library chat page:** open `http://127.0.0.1:8082/` in a browser (the drive-root `Start AI.bat`
+opens it). It is a dark-by-default Material 3 style chat page (light theme via the toggle) served by
+`scripts/prometheus_index/rag.py` from `scripts/prometheus_index/chat_page.html`: ask a question,
+see the answer with clickable Kiwix source links, and ask follow-ups (the last few turns are sent
+along). While the llamafile model is loading the page says "AI model is still starting…", and when no
+model is running it says "No AI model found"; in both cases it shows library search results instead.
+`Start AI.bat` with no arguments runs `ai start -Tier auto`; with arguments they are passed through
+(`Start AI.bat -Tier mid`). `torch ai start -Tier` also starts the model when the chat server is
+already running.
+
+**AI tiers (low, mid, high):** `-Tier auto` picks the highest tier that fits this computer:
+`high` for an NVIDIA GPU with at least 12 GiB VRAM (POSEIDON's 16 GiB), `mid` for a 6-8 GiB NVIDIA
+GPU or a strong CPU (at least 12 logical processors) with at least 32 GiB RAM, otherwise `low`
+(CPU-only laptops). If the chosen tier's folder `models\<tier>\` has no model, or its model exits
+before it becomes healthy, the launcher tries the next lower tier, one at a time (high, then mid,
+then low). A model that is still loading is left alone. An explicit `-Tier low|mid|high` starts from
+that tier. The chosen tier and the reason are written to `run\ai-tier.json` and shown by `/health`
+(`tier`, `tier_reason`) and in the chat page's model status. Thresholds can be changed with
+`HIGH_MIN_VRAM_GB`, `MID_MIN_VRAM_GB`, `MID_CPU_MIN_RAM_GB` and `MID_CPU_MIN_THREADS` in
+`config\prometheus.conf`. This is separate from the `start-auto` hardware tiers (BAC-147).
+The model files are pinned (file name, source repo, size, sha256) in `scripts/models.manifest`; see
+[models/README.md](models/README.md). `Stop AI.bat` (and `torch ai stop`) delete `run\ai-tier.json`.
+The chat server asks the model not to think (`chat_template_kwargs.enable_thinking=false`), removes any
+`<think>` reasoning from answers and history, answers only `localhost`/`127.0.0.1`/`[::1]` Host headers,
+and `POST /ask` needs `Content-Type: application/json`.
+
+HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`; `tier` and `tier_reason`
+come from `run\ai-tier.json`), `/sources`,
+`/query?q=TEXT&k=5&source=a,b` (top chunks with score,
+source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` or `POST /ask` with JSON
+`{"q": TEXT, "history": [...]}` (retrieves, then asks the local LLM on
 8081 to answer with citations; returns 503 when no model runs). Example:
 `Invoke-RestMethod "http://127.0.0.1:8082/query?q=boil+water&k=3&source=zimgit-water_en"`.
 
@@ -584,15 +617,15 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 ## Deploying changes to POSEIDON
 
 Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
-`scripts\` plus exactly five drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
-`Start AI.bat`, `Search.bat` and `README.txt`.** Those five use the same deploy steps as
+`scripts\` plus exactly six drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
+`Start AI.bat`, `Stop AI.bat`, `Search.bat` and `README.txt`.** Those six use the same deploy steps as
 `scripts\` (backup, SHA-256 check against the git blob, log). `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
 copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
 `layout=standalone`, `headroom_gb=25` and its source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
 2. List the files to copy, and the files the PR renamed away or deleted, and check both lists:
-   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those five root files
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those six root files
    (the same rule covers removals: a deploy never deletes outside `J:\scripts`).
 3. Back up all of `J:\scripts` to `J:\run\deploy-backup-<date>-pre-<sha>\` and hash-check the copy.
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file

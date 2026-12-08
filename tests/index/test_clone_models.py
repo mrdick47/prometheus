@@ -194,3 +194,33 @@ def test_shipped_clone_conf_defaults_to_smallest():
     repo = Path(__file__).resolve().parents[2]
     assert "\nmodels=smallest\n" in (repo / "config" / "clone.conf").read_text()
     assert load_preset(repo / "no-such-target", repo).models == "smallest"
+
+
+def test_models_all_copies_every_model(drives, monkeypatch, capsys):
+    seed_models(drives)
+    drives.conf("all")
+    code, out = drives.run(monkeypatch, capsys)
+    assert code == 0
+    for rel in ("models/embed/mini/model.onnx", "models/low/small.llamafile", "models/mid/big.gguf"):
+        assert drives.on_target(rel), rel
+
+
+def test_tier_folder_names_copy_every_model_in_that_tier(drives, monkeypatch, capsys):
+    seed_models(drives)
+    drives.put("models/high/large.gguf", size=9 * MIB)
+    drives.conf("low, high")
+    code, out = drives.run(monkeypatch, capsys)
+    assert code == 0
+    assert drives.on_target("models/low/small.llamafile")
+    assert drives.on_target("models/high/large.gguf")
+    assert not drives.on_target("models/mid/big.gguf")
+    assert not drives.on_target("models/embed/mini/model.onnx")
+
+
+def test_empty_tier_folder_warns(drives, monkeypatch, capsys):
+    seed_models(drives)
+    (drives.j / "models" / "high").mkdir(parents=True, exist_ok=True)
+    drives.conf("high")
+    code, out = drives.run(monkeypatch, capsys)
+    assert code == 0
+    assert "no model in" in out

@@ -9,7 +9,7 @@ source "${SCRIPT_DIR}/lib/prometheus.sh"
 
 usage() {
   cat <<'USAGE'
-Usage: start-ai.sh <low|mid|high>
+Usage: start-ai.sh [low|mid|high|auto]   (default auto: highest tier that fits)
 
 Start llamafile for the chosen tier, and a RAG helper if RAG_SERVER is
 set in config/prometheus.conf. The library must already be healthy;
@@ -30,7 +30,7 @@ for arg in "$@"; do
   case "${arg}" in
     -h|--help) usage; exit 0 ;;
     --force) FORCE_AI=1 ;;
-    low|mid|high)
+    low|mid|high|auto)
       if [[ -n "${tier}" ]]; then
         echo "tier already set to ${tier}" >&2
         exit 2
@@ -44,16 +44,21 @@ for arg in "$@"; do
     --tier=*)
       tier="${arg#--tier=}"
       ;;
-    *) echo "unknown argument: ${arg}" >&2; usage >&2; exit 2 ;;
+    -*) echo "unknown argument: ${arg}" >&2; usage >&2; exit 2 ;;
+    *) echo "invalid tier '${arg}': use auto, low, mid or high" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "${tier}" ]]; then
-  usage >&2
+  tier="auto"
+fi
+if [[ "${tier}" != low && "${tier}" != mid && "${tier}" != high && "${tier}" != auto ]]; then
+  echo "invalid tier '${tier}': use auto, low, mid or high" >&2
   exit 2
 fi
-if [[ "${tier}" != low && "${tier}" != mid && "${tier}" != high ]]; then
-  echo "tier must be low, mid, or high (got: ${tier})" >&2
+
+if [[ -n "${PROMETHEUS_VRAM_GB:-}" && ! "${PROMETHEUS_VRAM_GB}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "PROMETHEUS_VRAM_GB must be a number of GiB (0 or more), got '${PROMETHEUS_VRAM_GB}'" >&2
   exit 2
 fi
 

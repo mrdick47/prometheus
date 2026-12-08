@@ -233,6 +233,7 @@ except Exception:
 PY
 }
 
+# prometheus_wait_healthy NAME PORT PATH TIMEOUT_SEC [PID_FILE]
 prometheus_wait_healthy() {
   local name=$1
   local port=$2
@@ -240,12 +241,18 @@ prometheus_wait_healthy() {
   local timeout=$4
   local url
   url="$(prometheus_url "${port}" "${path}")"
-  local start now
+  local pid_file=${5:-} pid start now
   start="$(date +%s)"
   while true; do
     if prometheus_http_ok "${url}" 3; then
       prometheus_log INFO "${name} is healthy at ${url}"
       return 0
+    fi
+    # with a PID file, give up as soon as that process has exited
+    if [[ -n "${pid_file}" ]] && pid="$(prometheus_read_pid "${pid_file}")" \
+        && ! prometheus_pid_running "${pid}"; then
+      prometheus_log ERROR "${name} (PID ${pid}) exited before it became healthy at ${url}"
+      return 1
     fi
     now="$(date +%s)"
     if (( now - start >= timeout )); then
@@ -339,7 +346,7 @@ prometheus_start_library() {
   prometheus_spawn "${KIWIX_PID_FILE}" "${log}" \
     "${KIWIX_SERVE}" --port "${KIWIX_PORT}" --address "${PROMETHEUS_BIND}" \
     "${KIWIX_ZIMS[@]}" >/dev/null
-  if ! prometheus_wait_healthy "kiwix-serve" "${KIWIX_PORT}" "${KIWIX_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}"; then
+  if ! prometheus_wait_healthy "kiwix-serve" "${KIWIX_PORT}" "${KIWIX_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}" "${KIWIX_PID_FILE}"; then
     prometheus_log ERROR "kiwix-serve failed to start; see ${log}"
     return 1
   fi
@@ -423,6 +430,87 @@ prometheus_detect_gpu() {
   esac
 }
 
+# nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits prints MiB per GPU.
+# Prints the largest GPU in GiB (one decimal), or 0.
+prometheus_parse_nvidia_smi_memory() {
+  awk '
+    { gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "")
+      if ($0 ~ /^[0-9]+(\.[0-9]+)?([ \t]*(MiB|MB))?$/) {
+        mib = $0 + 0
+        if (mib > best) best = mib
+      } }
+    END { printf "%.1f\n", best / 1024 }'
+}
+
+prometheus_nvidia_vram_gb() {
+  if [[ -n "${PROMETHEUS_VRAM_GB:-}" ]]; then
+    if [[ ! "${PROMETHEUS_VRAM_GB}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      echo "PROMETHEUS_VRAM_GB must be a number of GiB (0 or more), got '${PROMETHEUS_VRAM_GB}'" >&2
+      return 2
+    fi
+    printf '%s\n' "${PROMETHEUS_VRAM_GB}"
+    return
+  fi
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null \
+      | prometheus_parse_nvidia_smi_memory
+    return
+  fi
+  printf '0\n'
+}
+
+prometheus_cpu_threads() {
+  if [[ -n "${PROMETHEUS_CPU_THREADS:-}" ]]; then
+    printf '%s\n' "${PROMETHEUS_CPU_THREADS}"
+    return
+  fi
+  if command -v nproc >/dev/null 2>&1; then
+    nproc
+    return
+  fi
+  getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1\n'
+}
+
+prometheus_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 >= b + 0) }'
+}
+
+# Three chat tiers (Rick 2026-12-07): high = NVIDIA GPU >= HIGH_MIN_VRAM_GB (12) VRAM;
+# mid = NVIDIA GPU >= MID_MIN_VRAM_GB (6) VRAM, or a strong CPU (>= MID_CPU_MIN_THREADS 12
+# logical processors) with >= MID_CPU_MIN_RAM_GB (32) RAM; low = everything else (CPU-only).
+# Picks the highest tier that fits. Sets CHAT_TIER and CHAT_TIER_REASON.
+prometheus_select_chat_tier() {
+  local ram_gb vram_gb threads high_vram mid_vram mid_cpu_ram mid_cpu_threads hw
+  ram_gb="$(prometheus_ram_gb)"
+  vram_gb="$(prometheus_nvidia_vram_gb)" || return 2
+  threads="$(prometheus_cpu_threads)"
+  high_vram="${HIGH_MIN_VRAM_GB:-12}"
+  mid_vram="${MID_MIN_VRAM_GB:-6}"
+  mid_cpu_ram="${MID_CPU_MIN_RAM_GB:-32}"
+  mid_cpu_threads="${MID_CPU_MIN_THREADS:-12}"
+  hw="NVIDIA VRAM ${vram_gb} GiB, RAM ${ram_gb} GiB, CPU threads ${threads}"
+  if prometheus_ge "${vram_gb}" "${high_vram}"; then
+    CHAT_TIER="high"
+    CHAT_TIER_REASON="auto: ${hw}; VRAM >= ${high_vram} GiB"
+  elif prometheus_ge "${vram_gb}" "${mid_vram}"; then
+    CHAT_TIER="mid"
+    CHAT_TIER_REASON="auto: ${hw}; VRAM >= ${mid_vram} GiB and < ${high_vram} GiB"
+  elif prometheus_ge "${ram_gb}" "${mid_cpu_ram}" && prometheus_ge "${threads}" "${mid_cpu_threads}"; then
+    CHAT_TIER="mid"
+    CHAT_TIER_REASON="auto: ${hw}; strong CPU with lots of RAM (>= ${mid_cpu_threads} threads, >= ${mid_cpu_ram} GiB RAM)"
+  else
+    CHAT_TIER="low"
+    CHAT_TIER_REASON="auto: ${hw}; CPU-only or small GPU, below the mid tier"
+  fi
+}
+
+prometheus_write_tier_state() {
+  local tier=$1 reason=$2
+  reason="${reason//\\/\\\\}"
+  reason="${reason//\"/\\\"}"
+  printf '{"tier":"%s","tier_reason":"%s"}\n' "${tier}" "${reason}" >"${RUN_DIR}/ai-tier.json" 2>/dev/null || true
+}
+
 prometheus_select_tier() {
   local ram_gb gpu
   ram_gb="$(prometheus_ram_gb)"
@@ -452,6 +540,8 @@ prometheus_select_tier() {
 }
 
 # Find a model for a tier. Sets MODEL_BIN and MODEL_KIND (llamafile|gguf).
+# First model file in models/<tier>, by name: *.llamafile first, then *.gguf. A multimodal
+# projector (*mmproj*, any case) is a companion file, never the model.
 prometheus_find_model() {
   local tier=$1
   local dir="${MODELS_DIR}/${tier}"
@@ -465,57 +555,53 @@ prometheus_find_model() {
     MODEL_BIN="${f}"
     MODEL_KIND=llamafile
     return 0
-  done < <(find "${dir}" -maxdepth 1 -type f \( -name '*.llamafile' -o -name '*.llamafile.exe' \) -print0)
+  done < <(find "${dir}" -maxdepth 1 -type f ! -iname '*mmproj*' \
+    \( -name '*.llamafile' -o -name '*.llamafile.exe' \) -print0 | sort -z)
   while IFS= read -r -d '' f; do
     MODEL_BIN="${f}"
     MODEL_KIND=gguf
     return 0
-  done < <(find "${dir}" -maxdepth 1 -type f -name '*.gguf' -print0)
+  done < <(find "${dir}" -maxdepth 1 -type f ! -iname '*mmproj*' -name '*.gguf' -print0 | sort -z)
   return 1
 }
 
-# Walk preferred, then mid, then low (skipping already tried).
+# First model in models/<tier> for the tier itself (used by callers that step down one tier
+# at a time). Sets SELECTED_TIER.
 prometheus_resolve_tier_model() {
-  local preferred=$1
-  local candidate
-  local tried=""
-  for candidate in "${preferred}" mid low; do
-    case " ${tried} " in
-      *" ${candidate} "*) continue ;;
-    esac
-    tried="${tried} ${candidate}"
-    if prometheus_find_model "${candidate}"; then
-      SELECTED_TIER="${candidate}"
-      return 0
-    fi
-  done
+  local tier=$1
+  if prometheus_find_model "${tier}"; then
+    SELECTED_TIER="${tier}"
+    return 0
+  fi
   SELECTED_TIER=""
   MODEL_BIN=""
   MODEL_KIND=""
   return 1
 }
 
+prometheus_next_tier() {
+  case "$1" in
+    high) printf 'mid\n' ;;
+    mid) printf 'low\n' ;;
+    *) printf '' ;;
+  esac
+}
+
 prometheus_library_healthy() {
   prometheus_http_ok "$(prometheus_url "${KIWIX_PORT}" "${KIWIX_HEALTH_PATH}")" 3
 }
 
-prometheus_start_llamafile() {
-  local tier=$1
-  if prometheus_is_alive "${LLAMAFILE_PID_FILE}" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}"; then
-    prometheus_log INFO "llamafile is already running"
-    return 0
-  fi
-  if ! prometheus_resolve_tier_model "${tier}"; then
-    prometheus_log ERROR "no llamafile or GGUF found for tier '${tier}' (looked in ${MODELS_DIR}/{${tier},mid,low})"
-    return 1
-  fi
+# Start the model found by prometheus_resolve_tier_model.
+# Prints up | loading (process alive, not healthy yet) | failed.
+prometheus_start_llamafile_once() {
   local cmd=()
   if [[ "${MODEL_KIND}" = "llamafile" ]]; then
     cmd=("${MODEL_BIN}")
   else
     if ! prometheus_resolve_llamafile_runtime; then
       prometheus_log ERROR "found ${MODEL_BIN} but no llamafile runtime in ${APPS_DIR}"
-      return 1
+      LLAMAFILE_START_RESULT="failed"
+      return
     fi
     cmd=("${LLAMAFILE}" -m "${MODEL_BIN}")
   fi
@@ -525,10 +611,71 @@ prometheus_start_llamafile() {
   prometheus_log INFO "starting llamafile tier=${SELECTED_TIER} kind=${MODEL_KIND} port=${LLAMAFILE_PORT} model=${MODEL_BIN}"
   PROMETHEUS_SPAWN_NICE=1 prometheus_spawn "${LLAMAFILE_PID_FILE}" "${log}" \
     "${cmd[@]}" "${extra[@]}" --host "${PROMETHEUS_BIND}" --port "${LLAMAFILE_PORT}" >/dev/null
-  if ! prometheus_wait_healthy "llamafile" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}"; then
-    prometheus_log ERROR "llamafile failed to start; see ${log}. The library is unaffected."
-    return 1
+  if prometheus_wait_healthy "llamafile" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}" "${LLAMAFILE_PID_FILE}"; then
+    LLAMAFILE_START_RESULT="up"
+    return
   fi
+  local pid
+  if pid="$(prometheus_read_pid "${LLAMAFILE_PID_FILE}")" && prometheus_pid_running "${pid}"; then
+    LLAMAFILE_START_RESULT="loading"
+    return
+  fi
+  prometheus_log ERROR "llamafile failed to start; see ${log}. The library is unaffected."
+  LLAMAFILE_START_RESULT="failed"
+}
+
+# -Tier low|mid|high|auto. auto picks the highest tier that fits. When the chosen tier has no
+# model, or its model fails to load or become healthy, fall back one tier at a time
+# (high -> mid -> low). A model that is still loading is left alone.
+# Writes run/ai-tier.json (tier, tier_reason) for the chat server's /health.
+prometheus_start_llamafile() {
+  local requested=$1 tier reason next
+  case "${requested}" in
+    high|mid|low) tier="${requested}"; reason="requested -Tier ${requested}" ;;
+    *)
+      prometheus_select_chat_tier || return 2   # bad PROMETHEUS_VRAM_GB: message already printed
+      tier="${CHAT_TIER}"
+      reason="${CHAT_TIER_REASON}"
+      ;;
+  esac
+  if prometheus_is_alive "${LLAMAFILE_PID_FILE}" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}"; then
+    prometheus_log INFO "llamafile is already running"
+    return 0
+  fi
+  while [[ -n "${tier}" ]]; do
+    if ! prometheus_resolve_tier_model "${tier}"; then
+      next="$(prometheus_next_tier "${tier}")"
+      if [[ -n "${next}" ]]; then
+        reason="${reason}; no model in models/${tier}, trying ${next}"
+        tier="${next}"
+        continue
+      fi
+      prometheus_log ERROR "no llamafile or GGUF found in ${MODELS_DIR}/low"
+      prometheus_write_tier_state "none" "${reason}; no model in models/low"
+      return 1
+    fi
+    prometheus_start_llamafile_once
+    case "${LLAMAFILE_START_RESULT}" in
+      up)
+        prometheus_write_tier_state "${tier}" "${reason}"
+        return 0
+        ;;
+      loading)
+        prometheus_write_tier_state "${tier}" "${reason}; model still loading"
+        return 1
+        ;;
+    esac
+    prometheus_stop_pid "llamafile" "${LLAMAFILE_PID_FILE}" || true
+    next="$(prometheus_next_tier "${tier}")"
+    if [[ -n "${next}" ]]; then
+      reason="${reason}; ${tier} tier failed to load, fell back to ${next}"
+      tier="${next}"
+      continue
+    fi
+    prometheus_write_tier_state "none" "${reason}; low tier failed to load"
+    return 1
+  done
+  return 1
 }
 
 prometheus_start_rag() {
@@ -550,7 +697,7 @@ prometheus_start_rag() {
   prometheus_log INFO "starting RAG server on port ${RAG_PORT}"
   prometheus_spawn "${RAG_PID_FILE}" "${log}" \
     "${rag}" --port "${RAG_PORT}" --host "${PROMETHEUS_BIND}" >/dev/null
-  if ! prometheus_wait_healthy "RAG" "${RAG_PORT}" "${RAG_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}"; then
+  if ! prometheus_wait_healthy "RAG" "${RAG_PORT}" "${RAG_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}" "${RAG_PID_FILE}"; then
     prometheus_log ERROR "RAG server failed to start; see ${log}. The library and llamafile are unaffected."
     return 1
   fi
@@ -617,6 +764,7 @@ prometheus_stop_all() {
   local status=0
   prometheus_stop_pid "RAG" "${RAG_PID_FILE}" || status=1
   prometheus_stop_pid "llamafile" "${LLAMAFILE_PID_FILE}" || status=1
+  rm -f "${RUN_DIR}/ai-tier.json"   # describes a running model; stale once it is stopped
   prometheus_stop_pid "kiwix-serve" "${KIWIX_PID_FILE}" || status=1
   if prometheus_library_healthy; then
     prometheus_log ERROR "kiwix-serve still answers HTTP after stop (not started by these scripts, or PID file missing?)"

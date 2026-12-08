@@ -1,0 +1,14 @@
+# Pinned AI model files (provenance and integrity). Columns are separated by TAB:
+#   kind  dir  file  sha256  size_bytes  url
+# kind: model | runtime | runtime-alt (same file as the runtime under its other name; url "-" = no download).
+# Read by scripts/verify-models.ps1 (Get-FileHash), scripts/verify-models.sh (sha256sum),
+# prometheus_index/models.py (torch models fetch) and prometheus_index/clone.py.
+# Model sha256 and size come from the Hugging Face file listing (lfs.oid, size) of the exact file:
+#   https://huggingface.co/api/models/<repo>/tree/main  (nothing was downloaded to get them).
+# Runtime sha256 is the GitHub release asset digest (https://api.github.com/repos/mozilla-ai/llamafile/releases/tags/0.10.7).
+# Change a line only together with models/README.md. Licenses: Apache-2.0 (Qwen3.5 models, llamafile).
+model	models/low	Qwen_Qwen3.5-2B-Q4_K_M.gguf	57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8	1396198496	https://huggingface.co/bartowski/Qwen_Qwen3.5-2B-GGUF/resolve/main/Qwen_Qwen3.5-2B-Q4_K_M.gguf
+model	models/mid	Qwen_Qwen3.5-4B-Q4_K_M.gguf	13c16f426047e2de38cd075bdade4a7bcbc8c774384876f677740cda65f8a983	3013027808	https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-Q4_K_M.gguf
+model	models/high	Qwen_Qwen3.5-9B-Q5_K_M.gguf	a686d88ec1e6881f9bf161526826cd6d6874b7f0e80e0f79acf6144a132c5d7e	7111487520	https://huggingface.co/bartowski/Qwen_Qwen3.5-9B-GGUF/resolve/main/Qwen_Qwen3.5-9B-Q5_K_M.gguf
+runtime	apps	llamafile.exe	fc6c53ebb362257d3a87df0c20e424381b16bf0d790e4e25aa64e32adfe3e9a5	367091253	https://github.com/mozilla-ai/llamafile/releases/download/0.10.7/llamafile-0.10.7
+runtime-alt	apps	llamafile	fc6c53ebb362257d3a87df0c20e424381b16bf0d790e4e25aa64e32adfe3e9a5	367091253	-

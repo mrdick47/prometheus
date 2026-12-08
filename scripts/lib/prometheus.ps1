@@ -62,30 +62,38 @@ function Read-PrometheusConfig {
 
 function Set-PrometheusDefaults {
     if (-not (Get-Variable -Name PROMETHEUS_BIND -Scope Script -ErrorAction SilentlyContinue)) { $script:PROMETHEUS_BIND = "0.0.0.0" }
-    if (-not $script:PROMETHEUS_BIND) { $script:PROMETHEUS_BIND = "0.0.0.0" }
-    if (-not $script:KIWIX_PORT) { $script:KIWIX_PORT = "8080" }
-    if (-not $script:KIWIX_HEALTH_PATH) { $script:KIWIX_HEALTH_PATH = "/" }
-    if (-not $script:LLAMAFILE_PORT) { $script:LLAMAFILE_PORT = "8081" }
-    if (-not $script:LLAMAFILE_HEALTH_PATH) { $script:LLAMAFILE_HEALTH_PATH = "/v1/models" }
-    if (-not $script:LLAMAFILE_ARGS) { $script:LLAMAFILE_ARGS = "--server --nobrowser" }
+    if (-not (Get-Variable -Name KIWIX_PORT -Scope Script -ErrorAction SilentlyContinue)) { $script:KIWIX_PORT = "8080" }
+    if (-not (Get-Variable -Name KIWIX_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue)) { $script:KIWIX_HEALTH_PATH = "/" }
+    if (-not (Get-Variable -Name LLAMAFILE_PORT -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_PORT = "8081" }
+    if (-not (Get-Variable -Name LLAMAFILE_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_HEALTH_PATH = "/v1/models" }
+    if (-not (Get-Variable -Name LLAMAFILE_ARGS -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_ARGS = "--server --nobrowser" }
     if (-not (Get-Variable -Name RAG_PORT -Scope Script -ErrorAction SilentlyContinue) -or -not $script:RAG_PORT) { $script:RAG_PORT = "8082" }
     if (-not (Get-Variable -Name RAG_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue) -or -not $script:RAG_HEALTH_PATH) { $script:RAG_HEALTH_PATH = "/" }
     if (-not (Get-Variable -Name RAG_SERVER -Scope Script -ErrorAction SilentlyContinue)) { $script:RAG_SERVER = "" }
-    if (-not $script:HEALTH_TIMEOUT_SEC) { $script:HEALTH_TIMEOUT_SEC = "45" }
-    if (-not $script:HEALTH_POLL_SEC) { $script:HEALTH_POLL_SEC = "0.5" }
-    if (-not $script:LIBRARY_DIR) { $script:LIBRARY_DIR = "library" }
-    if (-not $script:APPS_DIR) { $script:APPS_DIR = "apps" }
-    if (-not $script:MODELS_DIR) { $script:MODELS_DIR = "models" }
-    if (-not $script:INDEX_DIR) { $script:INDEX_DIR = "index" }
-    if (-not $script:RUN_DIR) { $script:RUN_DIR = "run" }
-    if (-not $script:LOG_DIR) { $script:LOG_DIR = "run\logs" }
+    if (-not (Get-Variable -Name HEALTH_TIMEOUT_SEC -Scope Script -ErrorAction SilentlyContinue)) { $script:HEALTH_TIMEOUT_SEC = "45" }
+    if (-not (Get-Variable -Name HEALTH_POLL_SEC -Scope Script -ErrorAction SilentlyContinue)) { $script:HEALTH_POLL_SEC = "0.5" }
+    if (-not (Get-Variable -Name LIBRARY_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:LIBRARY_DIR = "library" }
+    if (-not (Get-Variable -Name APPS_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:APPS_DIR = "apps" }
+    if (-not (Get-Variable -Name MODELS_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:MODELS_DIR = "models" }
+    if (-not (Get-Variable -Name INDEX_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:INDEX_DIR = "index" }
+    if (-not (Get-Variable -Name RUN_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:RUN_DIR = "run" }
+    if (-not (Get-Variable -Name LOG_DIR -Scope Script -ErrorAction SilentlyContinue)) { $script:LOG_DIR = "run\logs" }
     if (-not (Get-Variable -Name KIWIX_SERVE -Scope Script -ErrorAction SilentlyContinue)) { $script:KIWIX_SERVE = "" }
     if (-not (Get-Variable -Name LLAMAFILE -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE = "" }
-    if (-not $script:HIGH_MIN_RAM_GB) { $script:HIGH_MIN_RAM_GB = "32" }
-    if (-not $script:HIGH_REQUIRES_DISCRETE_GPU) { $script:HIGH_REQUIRES_DISCRETE_GPU = "1" }
-    if (-not $script:MID_MIN_RAM_GB) { $script:MID_MIN_RAM_GB = "16" }
-    if (-not $script:MID_GPU_MIN_RAM_GB) { $script:MID_GPU_MIN_RAM_GB = "8" }
-    if (-not $script:LOW_MIN_RAM_GB) { $script:LOW_MIN_RAM_GB = "8" }
+    if (-not (Get-Variable -Name HIGH_MIN_RAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:HIGH_MIN_RAM_GB = "32" }
+    if (-not (Get-Variable -Name HIGH_REQUIRES_DISCRETE_GPU -Scope Script -ErrorAction SilentlyContinue)) { $script:HIGH_REQUIRES_DISCRETE_GPU = "1" }
+    if (-not (Get-Variable -Name MID_MIN_RAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:MID_MIN_RAM_GB = "16" }
+    if (-not (Get-Variable -Name MID_GPU_MIN_RAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:MID_GPU_MIN_RAM_GB = "8" }
+    if (-not (Get-Variable -Name LOW_MIN_RAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:LOW_MIN_RAM_GB = "8" }
+    # Three chat tiers (low, mid, high), Rick 2026-12-07:
+    #   high = NVIDIA GPU with >= HIGH_MIN_VRAM_GB VRAM (POSEIDON: 16 GiB)
+    #   mid  = NVIDIA GPU with >= MID_MIN_VRAM_GB VRAM (6-8 GiB GPUs), or a strong CPU
+    #          (>= MID_CPU_MIN_THREADS logical processors) with >= MID_CPU_MIN_RAM_GB RAM
+    #   low  = everything else (CPU-only laptops, ~16 GiB or 8 GiB RAM)
+    if (-not (Get-Variable -Name HIGH_MIN_VRAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:HIGH_MIN_VRAM_GB = "12" }
+    if (-not (Get-Variable -Name MID_MIN_VRAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:MID_MIN_VRAM_GB = "6" }
+    if (-not (Get-Variable -Name MID_CPU_MIN_RAM_GB -Scope Script -ErrorAction SilentlyContinue)) { $script:MID_CPU_MIN_RAM_GB = "32" }
+    if (-not (Get-Variable -Name MID_CPU_MIN_THREADS -Scope Script -ErrorAction SilentlyContinue)) { $script:MID_CPU_MIN_THREADS = "12" }
 }
 
 function Get-PrometheusAbs {
@@ -210,7 +218,8 @@ function Test-PrometheusHttpOk {
 }
 
 function Wait-PrometheusHealthy {
-    param([string]$Name, [string]$Port, [string]$Path, [int]$TimeoutSec)
+    # With -PidFile, gives up as soon as that process has exited instead of waiting out the timeout.
+    param([string]$Name, [string]$Port, [string]$Path, [int]$TimeoutSec, [string]$PidFile = "")
     $url = Get-PrometheusUrl -Port $Port -Path $Path
     $start = Get-Date
     $poll = [double]$script:HEALTH_POLL_SEC
@@ -219,6 +228,13 @@ function Wait-PrometheusHealthy {
         if (Test-PrometheusHttpOk -Url $url -TimeoutSec 3) {
             Write-PrometheusLog -Level INFO -Message "$Name is healthy at $url"
             return $true
+        }
+        if ($PidFile) {
+            $procId = Get-PrometheusPid -File $PidFile
+            if ($procId -and -not (Test-PrometheusPidRunning -ProcessId $procId)) {
+                Write-PrometheusLog -Level ERROR -Message "$Name (PID $procId) exited before it became healthy at $url"
+                return $false
+            }
         }
         if (((Get-Date) - $start).TotalSeconds -ge $TimeoutSec) {
             Write-PrometheusLog -Level ERROR -Message "$Name did not become healthy at $url within ${TimeoutSec}s"
@@ -291,7 +307,7 @@ function Start-PrometheusLibrary {
     Write-PrometheusLog -Level INFO -Message "starting kiwix-serve on port $($script:KIWIX_PORT) with $($zims.Count) ZIM file(s)"
     $args = @("--port", $script:KIWIX_PORT, "--address", $script:PROMETHEUS_BIND) + @($zims.FullName)
     Start-PrometheusProcess -PidFile $script:KIWIX_PID_FILE -LogFile $log -FilePath $script:KIWIX_SERVE -Arguments $args | Out-Null
-    if (-not (Wait-PrometheusHealthy -Name "kiwix-serve" -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC))) {
+    if (-not (Wait-PrometheusHealthy -Name "kiwix-serve" -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:KIWIX_PID_FILE)) {
         Write-PrometheusLog -Level ERROR -Message "kiwix-serve failed to start; see $log"
         return $false
     }
@@ -329,6 +345,150 @@ function Get-PrometheusGpu {
     }
 }
 
+function ConvertFrom-NvidiaSmiMemory {
+    # nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits prints MiB, one GPU per
+    # line (e.g. "16376"). Returns the largest GPU in GiB, or 0 when there is no usable line.
+    param([string]$Text)
+    $best = 0.0
+    foreach ($line in (($Text -replace "`r", "") -split "`n")) {
+        $t = $line.Trim()
+        if ($t -match '^([0-9]+(?:\.[0-9]+)?)\s*(MiB|MB)?$') {
+            $gib = [double]$Matches[1] / 1024
+            if ($gib -gt $best) { $best = $gib }
+        }
+    }
+    return [Math]::Round($best, 1)
+}
+
+function Get-PrometheusProperty {
+    # Property value or $null; safe under Set-StrictMode when the property does not exist.
+    param($Object, [string]$Name)
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
+function Get-PrometheusNvidiaVramGb {
+    # Largest NVIDIA GPU memory in GiB (0 = no NVIDIA GPU found). Sources, in order:
+    # PROMETHEUS_VRAM_GB (override, tests), nvidia-smi, then on Windows the display-adapter
+    # registry value HardwareInformation.qwMemorySize (Win32_VideoController.AdapterRAM is a
+    # 32-bit value and caps at 4 GiB, so it is not used).
+    $override = Get-PrometheusVramOverride
+    if ($null -ne $override) { return $override }
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($smi) {
+        try {
+            $out = & $smi.Source --query-gpu=memory.total --format=csv,noheader,nounits 2>$null
+            $gb = ConvertFrom-NvidiaSmiMemory (($out | Out-String))
+            if ($gb -gt 0) { return $gb }
+        }
+        catch {
+            Write-PrometheusLog -Level INFO -Message "nvidia-smi failed ($($_.Exception.Message)); trying the registry"
+        }
+    }
+    if ($env:OS -eq "Windows_NT") {
+        $best = 0.0
+        $class = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        foreach ($key in @(Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue)) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+                # a key without the property is normal (StrictMode would throw on $props.Name)
+                $desc = [string](Get-PrometheusProperty -Object $props -Name "DriverDesc")
+                if ($desc -notmatch 'NVIDIA') { continue }
+                $mem = Get-PrometheusProperty -Object $props -Name "HardwareInformation.qwMemorySize"
+                if ($mem -is [byte[]] -and $mem.Length -ge 8) { $mem = [BitConverter]::ToInt64($mem, 0) }
+                if ($mem) {
+                    $gib = [double]$mem / 1GB
+                    if ($gib -gt $best) { $best = $gib }
+                }
+            }
+            catch { continue }   # one unreadable adapter key must not hide the others
+        }
+        return [Math]::Round($best, 1)
+    }
+    return 0
+}
+
+function Get-PrometheusNumberSetting {
+    param([string]$Name, [double]$Default)
+    if (Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue) {
+        $v = Get-Variable -Name $Name -Scope Script -ValueOnly
+        if ($v) { return [double]$v }
+    }
+    return $Default
+}
+
+function Get-PrometheusCpuThreads {
+    # Logical processors. PROMETHEUS_CPU_THREADS overrides (tests).
+    if ($env:PROMETHEUS_CPU_THREADS) { return [int]$env:PROMETHEUS_CPU_THREADS }
+    return [int][Environment]::ProcessorCount
+}
+
+function Select-PrometheusChatTier {
+    # Picks the highest of the three chat tiers (high, mid, low) that fits this computer.
+    # Returns @{ Tier = "high"|"mid"|"low"; Reason = "..." }.
+    $ramGb = Get-PrometheusRamGb
+    $vramGb = Get-PrometheusNvidiaVramGb
+    $threads = Get-PrometheusCpuThreads
+    $highVram = Get-PrometheusNumberSetting "HIGH_MIN_VRAM_GB" 12
+    $midVram = Get-PrometheusNumberSetting "MID_MIN_VRAM_GB" 6
+    $midCpuRam = Get-PrometheusNumberSetting "MID_CPU_MIN_RAM_GB" 32
+    $midCpuThreads = Get-PrometheusNumberSetting "MID_CPU_MIN_THREADS" 12
+    $hw = "NVIDIA VRAM $vramGb GiB, RAM $ramGb GiB, CPU threads $threads"
+    if ($vramGb -ge $highVram) {
+        return @{ Tier = "high"; Reason = "auto: $hw; VRAM >= $highVram GiB" }
+    }
+    if ($vramGb -ge $midVram) {
+        return @{ Tier = "mid"; Reason = "auto: $hw; VRAM >= $midVram GiB and < $highVram GiB" }
+    }
+    if ($ramGb -ge $midCpuRam -and $threads -ge $midCpuThreads) {
+        return @{ Tier = "mid"; Reason = "auto: $hw; strong CPU with lots of RAM (>= $midCpuThreads threads, >= $midCpuRam GiB RAM)" }
+    }
+    return @{ Tier = "low"; Reason = "auto: $hw; CPU-only or small GPU, below the mid tier" }
+}
+
+function Resolve-PrometheusRequestedTier {
+    # -Tier value -> low | mid | high | auto (empty = auto).
+    param([string]$Tier)
+    switch (($Tier + "").ToLower()) {
+        "high" { return "high" }
+        "mid" { return "mid" }
+        "low" { return "low" }
+        "auto" { return "auto" }
+        "" { return "auto" }
+        default { throw "invalid tier '$Tier': use auto, low, mid or high" }
+    }
+}
+
+function Get-PrometheusVramOverride {
+    # PROMETHEUS_VRAM_GB (GiB, 0 or more) or $null when unset. A bad value is an error, not 0.
+    if (-not $env:PROMETHEUS_VRAM_GB) { return $null }
+    $v = 0.0
+    $style = [Globalization.NumberStyles]::Float
+    if (-not [double]::TryParse($env:PROMETHEUS_VRAM_GB, $style, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or $v -lt 0) {
+        throw "PROMETHEUS_VRAM_GB must be a number of GiB (0 or more), got '$($env:PROMETHEUS_VRAM_GB)'"
+    }
+    return $v
+}
+
+function Write-PrometheusTierState {
+    param([string]$Tier, [string]$Reason)
+    $file = Join-Path $script:RUN_DIR "ai-tier.json"
+    $obj = [ordered]@{ tier = $Tier; tier_reason = $Reason; written = (Get-Date).ToString("s") }
+    try {
+        $json = $obj | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($file, $json, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {
+        Write-PrometheusLog -Level WARN -Message "could not write ${file}: $($_.Exception.Message)"
+    }
+}
+
+function Remove-PrometheusTierState {
+    # The tier file describes a running model; once the model is stopped it would be stale.
+    Remove-Item -LiteralPath (Join-Path $script:RUN_DIR "ai-tier.json") -Force -ErrorAction SilentlyContinue
+}
+
 function Select-PrometheusTier {
     $ramGb = Get-PrometheusRamGb
     Get-PrometheusGpu
@@ -344,19 +504,22 @@ function Select-PrometheusTier {
     return "none"
 }
 
+# First model file in models\<tier>, by name: *.llamafile first, then *.gguf.
 function Find-PrometheusModel {
     param([string]$Tier)
     $dir = Join-Path $script:MODELS_DIR $Tier
     $script:MODEL_BIN = $null
     $script:MODEL_KIND = $null
     if (-not (Test-Path -LiteralPath $dir)) { return $false }
-    $llama = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -like "*.llamafile" -or $_.Name -like "*.llamafile.exe" })
+    # a multimodal projector (*mmproj*, any case) is a companion file, never the model
+    $files = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -notmatch 'mmproj' } | Sort-Object Name)
+    $llama = @($files | Where-Object { $_.Name -like "*.llamafile" -or $_.Name -like "*.llamafile.exe" })
     if ($llama.Count -gt 0) {
         $script:MODEL_BIN = $llama[0].FullName
         $script:MODEL_KIND = "llamafile"
         return $true
     }
-    $gguf = @(Get-ChildItem -LiteralPath $dir -File -Filter *.gguf)
+    $gguf = @($files | Where-Object { $_.Name -like "*.gguf" })
     if ($gguf.Count -gt 0) {
         $script:MODEL_BIN = $gguf[0].FullName
         $script:MODEL_KIND = "gguf"
@@ -365,41 +528,19 @@ function Find-PrometheusModel {
     return $false
 }
 
-function Resolve-PrometheusTierModel {
-    param([string]$Preferred)
-    $order = @($Preferred, "mid", "low") | Select-Object -Unique
-    foreach ($candidate in $order) {
-        if (Find-PrometheusModel -Tier $candidate) {
-            $script:SELECTED_TIER = $candidate
-            return $true
-        }
-    }
-    $script:SELECTED_TIER = $null
-    $script:MODEL_BIN = $null
-    $script:MODEL_KIND = $null
-    return $false
-}
-
 function Test-PrometheusLibraryHealthy {
     return (Test-PrometheusHttpOk -Url (Get-PrometheusUrl -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH) -TimeoutSec 3)
 }
 
-function Start-PrometheusLlamafile {
-    param([string]$Tier)
-    if (Test-PrometheusAlive -PidFile $script:LLAMAFILE_PID_FILE -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH) {
-        Write-PrometheusLog -Level INFO -Message "llamafile is already running"
-        return $true
-    }
-    if (-not (Resolve-PrometheusTierModel -Preferred $Tier)) {
-        Write-PrometheusLog -Level ERROR -Message "no llamafile or GGUF found for tier '$Tier' (looked in $($script:MODELS_DIR)\{$Tier,mid,low})"
-        return $false
-    }
+function Start-PrometheusLlamafileOnce {
+    # Start the model in $script:MODEL_BIN (set by Find-PrometheusModel). Returns "up", "loading" (process
+    # alive and port open but /v1/models not ready within HEALTH_TIMEOUT_SEC) or "failed".
     $filePath = $script:MODEL_BIN
     $extra = @()
     if ($script:MODEL_KIND -eq "gguf") {
         if (-not (Resolve-LlamafileRuntime)) {
             Write-PrometheusLog -Level ERROR -Message "found $($script:MODEL_BIN) but no llamafile runtime in $($script:APPS_DIR)"
-            return $false
+            return "failed"
         }
         $filePath = $script:LLAMAFILE
         $extra = @("-m", $script:MODEL_BIN)
@@ -408,15 +549,85 @@ function Start-PrometheusLlamafile {
     if ($script:LLAMAFILE_ARGS) {
         $argTokens = $script:LLAMAFILE_ARGS.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
     }
-    $args = $extra + $argTokens + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
+    $launchArgs = $extra + $argTokens + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
     $log = Join-Path $script:LOG_DIR "llamafile.log"
     Write-PrometheusLog -Level INFO -Message "starting llamafile tier=$($script:SELECTED_TIER) kind=$($script:MODEL_KIND) port=$($script:LLAMAFILE_PORT) model=$($script:MODEL_BIN)"
-    Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $args | Out-Null
-    if (-not (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC))) {
-        Write-PrometheusLog -Level ERROR -Message "llamafile failed to start; see $log. The library is unaffected."
+    Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $launchArgs | Out-Null
+    if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:LLAMAFILE_PID_FILE) {
+        return "up"
+    }
+    $procId = Get-PrometheusPid -File $script:LLAMAFILE_PID_FILE
+    if ($procId -and (Test-PrometheusPidRunning -ProcessId $procId)) {
+        # alive but not healthy yet: still loading; the chat page shows "AI model is still starting"
+        return "loading"
+    }
+    Write-PrometheusLog -Level ERROR -Message "llamafile failed to start; see $log. The library is unaffected."
+    return "failed"
+}
+
+function Get-PrometheusNextTier {
+    param([string]$Tier)
+    switch ($Tier) {
+        "high" { return "mid" }
+        "mid" { return "low" }
+        default { return $null }
+    }
+}
+
+function Start-PrometheusLlamafile {
+    # -Tier low|mid|high|auto. auto picks the highest tier that fits this computer. When the
+    # chosen tier has no model, or its model fails to load or become healthy, fall back one tier
+    # at a time (high -> mid -> low). A model that is still loading is left alone.
+    # Writes run\ai-tier.json (tier, tier_reason) for the chat server's /health.
+    param([string]$Tier)
+    $requested = Resolve-PrometheusRequestedTier -Tier $Tier
+    if ($requested -eq "auto") {
+        $pick = Select-PrometheusChatTier
+        $tier = $pick.Tier
+        $reason = $pick.Reason
+    }
+    else {
+        $tier = $requested
+        $reason = "requested -Tier $Tier"
+    }
+    if (Test-PrometheusAlive -PidFile $script:LLAMAFILE_PID_FILE -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH) {
+        Write-PrometheusLog -Level INFO -Message "llamafile is already running"
+        return $true
+    }
+    while ($tier) {
+        if (-not (Find-PrometheusModel -Tier $tier)) {
+            $next = Get-PrometheusNextTier $tier
+            if ($next) {
+                $reason = "$reason; no model in models\$tier, trying $next"
+                $tier = $next
+                continue
+            }
+            Write-PrometheusLog -Level ERROR -Message "no llamafile or GGUF found in $($script:MODELS_DIR)\low"
+            Write-PrometheusTierState -Tier "none" -Reason "$reason; no model in models\low"
+            return $false
+        }
+        $script:SELECTED_TIER = $tier
+        $result = Start-PrometheusLlamafileOnce
+        if ($result -eq "up") {
+            Write-PrometheusTierState -Tier $tier -Reason $reason
+            return $true
+        }
+        if ($result -eq "loading") {
+            # still loading: do not kill it and start another model; the chat page shows "starting"
+            Write-PrometheusTierState -Tier $tier -Reason "$reason; model still loading"
+            return $false
+        }
+        [void](Stop-PrometheusPid -Name "llamafile" -PidFile $script:LLAMAFILE_PID_FILE)
+        $next = Get-PrometheusNextTier $tier
+        if ($next) {
+            $reason = "$reason; $tier tier failed to load, fell back to $next"
+            $tier = $next
+            continue
+        }
+        Write-PrometheusTierState -Tier "none" -Reason "$reason; low tier failed to load"
         return $false
     }
-    return $true
+    return $false
 }
 
 function Start-PrometheusRag {
@@ -437,7 +648,7 @@ function Start-PrometheusRag {
     Write-PrometheusLog -Level INFO -Message "starting RAG server on port $($script:RAG_PORT)"
     $args = @("--port", $script:RAG_PORT, "--host", $script:PROMETHEUS_BIND)
     Start-PrometheusProcess -PidFile $script:RAG_PID_FILE -LogFile $log -FilePath $rag -Arguments $args | Out-Null
-    if (-not (Wait-PrometheusHealthy -Name "RAG" -Port $script:RAG_PORT -Path $script:RAG_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC))) {
+    if (-not (Wait-PrometheusHealthy -Name "RAG" -Port $script:RAG_PORT -Path $script:RAG_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:RAG_PID_FILE)) {
         Write-PrometheusLog -Level ERROR -Message "RAG server failed to start; see $log. The library and llamafile are unaffected."
         return $false
     }
@@ -504,6 +715,7 @@ function Stop-PrometheusAll {
     $ok = $true
     if (-not (Stop-PrometheusPid -Name "RAG" -PidFile $script:RAG_PID_FILE)) { $ok = $false }
     if (-not (Stop-PrometheusPid -Name "llamafile" -PidFile $script:LLAMAFILE_PID_FILE)) { $ok = $false }
+    Remove-PrometheusTierState
     if (-not (Stop-PrometheusPid -Name "kiwix-serve" -PidFile $script:KIWIX_PID_FILE)) { $ok = $false }
     if (Test-PrometheusLibraryHealthy) {
         Write-PrometheusLog -Level ERROR -Message "kiwix-serve still answers HTTP after stop (not started by these scripts, or PID file missing?)"

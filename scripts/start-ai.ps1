@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("low", "mid", "high")]
+    [ValidateSet("low", "mid", "high", "auto")]
     [string]$Tier,
     [switch]$Force,
     [switch]$Help
@@ -11,9 +11,9 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-if ($Help -or -not $Tier) {
+if ($Help) {
     @"
-Usage: start-ai.ps1 [-Tier] <low|mid|high>
+Usage: start-ai.ps1 [-Tier] <low|mid|high|auto>   (default auto: highest tier that fits)
 
 Start llamafile for the chosen tier, and a RAG helper if RAG_SERVER is
 set in config/prometheus.conf. The library must already be healthy;
@@ -27,11 +27,19 @@ library is left running.
 If script execution is blocked:
   powershell -ExecutionPolicy Bypass -File .\scripts\start-ai.ps1 -Tier mid
 "@
-    if ($Help) { exit 0 } else { exit 2 }
+    exit 0
 }
+if (-not $Tier) { $Tier = "auto" }
 
 . (Join-Path $PSScriptRoot "lib\prometheus.ps1")
 Initialize-Prometheus
+try {
+    [void](Get-PrometheusVramOverride)   # a bad PROMETHEUS_VRAM_GB stops here, before anything starts
+}
+catch {
+    Write-Host "start-ai: $($_.Exception.Message)"
+    exit 2
+}
 if (-not $Force) {
     $ai = Test-PrometheusAiPermitted
     if (-not $ai.Ok) {
@@ -39,5 +47,12 @@ if (-not $Force) {
         exit 0
     }
 }
-$code = Start-PrometheusAi -Tier $Tier
+try {
+    $code = Start-PrometheusAi -Tier $Tier
+}
+catch {
+    # a bad override (e.g. PROMETHEUS_VRAM_GB=abc): say so plainly and exit 2 instead of a stack trace
+    Write-Host "start-ai: $($_.Exception.Message)"
+    exit 2
+}
 exit $code

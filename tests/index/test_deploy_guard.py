@@ -142,11 +142,17 @@ def test_readme_deploy_section_keeps_config_out():
     assert re.search(r"-HeadroomGB.*separate|separate.*-HeadroomGB", readme, flags=re.S)
 
 
-def test_deploy_set_allows_exactly_the_five_drive_root_files():
-    five = ["Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt"]
-    assert g.outside_deploy_set(five) == []
+def test_deploy_set_allows_exactly_the_six_drive_root_files(capsys):
+    six = ["Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat", "Search.bat",
+           "README.txt"]
+    assert tuple(six) == g.DEPLOY_ROOT_FILES
+    assert g.outside_deploy_set(six) == []
     assert g.outside_deploy_set(["./Start Library.bat"]) == []
-    assert g.main(["files", *five, "scripts/torch.ps1"]) == 0
+    assert g.main(["files", *six, "scripts/torch.ps1"]) == 0
+    assert g.main(["files", "Stop AI.bat"]) == 0
+    capsys.readouterr()
+    assert g.main(["files", "Stop AI.bat.bak"]) == 1
+    assert "the six drive-root files" in capsys.readouterr().out
     other_root = ["README.md", "Search.cmd", "Start.bat", "readme.txt", "docs/README.txt",
                   "Start Library.bat.bak"]
     assert g.outside_deploy_set(other_root) == other_root

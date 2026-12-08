@@ -28,7 +28,7 @@ a Linear card in Bacon Lab / Prometheus (put `BAC-NNN` in the branch name and PR
    installs software, or opens firewall ports on its own; those steps are documented for a human
    to run at an approved deploy.
 6. **Deploys** follow the README "Deploying changes to POSEIDON" section (backup, exact-commit
-   copy, hash check, smoke test). The deploy set is `scripts/` plus the five drive-root files (`Start Library.bat`, `Stop Library.bat`, `Start AI.bat`, `Search.bat`, `README.txt`); `config/` on a drive is never
+   copy, hash check, smoke test). The deploy set is `scripts/` plus the six drive-root files (`Start Library.bat`, `Stop Library.bat`, `Start AI.bat`, `Stop AI.bat`, `Search.bat`, `README.txt`); `config/` on a drive is never
    overwritten by a deploy, and `deployguard clone-conf` refuses a weaker clone.conf. Merges and
    deploys need an explicit OK.
 

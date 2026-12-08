@@ -98,6 +98,7 @@ ROOT_LAUNCHERS = {
     "Start Library.bat": "kiwix start",
     "Stop Library.bat": "kiwix stop",
     "Start AI.bat": "ai start",
+    "Stop AI.bat": "ai stop",
     "Search.bat": "query",
 }
 SCRIPTS_BAT_LAUNCHERS = ("clone-drive", "index", "install-schedule", "start-auto",
@@ -195,8 +196,12 @@ def test_every_bat_and_readme_txt_is_crlf_in_blob_archive_and_worktree():
 def test_root_launchers_pause_behavior():
     root = {n: (REPO / n).read_bytes().decode("ascii").replace("\r\n", "\n") for n in ROOT_LAUNCHERS}
     # start/stop launchers always pause, and show the address read from config\prometheus.conf
-    for n in ("Start Library.bat", "Start AI.bat", "Stop Library.bat"):
+    for n in ("Start Library.bat", "Start AI.bat", "Stop Library.bat", "Stop AI.bat"):
         assert "\npause\n" in root[n], n
+    stop_ai = root["Stop AI.bat"]
+    assert "echo Stop AI failed with exit code %RC%." in stop_ai
+    # always pauses: the pause is not behind a condition
+    assert stop_ai.rstrip().endswith("pause\nendlocal & exit /b %RC%")
     assert 'findstr /b /i "KIWIX_PORT=" "%~dp0config\\prometheus.conf"' in root["Start Library.bat"]
     assert "echo Library: http://127.0.0.1:%KPORT%/" in root["Start Library.bat"]
     assert 'findstr /b /i "RAG_PORT=" "%~dp0config\\prometheus.conf"' in root["Start AI.bat"]

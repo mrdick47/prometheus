@@ -52,6 +52,7 @@ drive, with a short plain-text `README.txt`:
 | `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
 | `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
 | `Start AI.bat` | Start the AI chat (chat server, plus the low-tier llamafile model when double-clicked) and open the library chat page -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start -Tier low` |
+| `Stop AI.bat` | Stop the AI chat server and the llamafile model (the library keeps running) | `scripts\torch.ps1 ai stop` |
 | `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
 | `README.txt` | This short guide, in plain text | |
 
@@ -596,15 +597,15 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 ## Deploying changes to POSEIDON
 
 Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
-`scripts\` plus exactly five drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
-`Start AI.bat`, `Search.bat` and `README.txt`.** Those five use the same deploy steps as
+`scripts\` plus exactly six drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
+`Start AI.bat`, `Stop AI.bat`, `Search.bat` and `README.txt`.** Those six use the same deploy steps as
 `scripts\` (backup, SHA-256 check against the git blob, log). `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
 copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
 `layout=standalone`, `headroom_gb=25` and its source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
 2. List the files to copy, and the files the PR renamed away or deleted, and check both lists:
-   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those five root files
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those six root files
    (the same rule covers removals: a deploy never deletes outside `J:\scripts`).
 3. Back up all of `J:\scripts` to `J:\run\deploy-backup-<date>-pre-<sha>\` and hash-check the copy.
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file

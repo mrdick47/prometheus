@@ -90,6 +90,7 @@ class Preset:
     budget_gb: float = 0.0
     headroom_gb: float = 10.0
     path: str = ""
+    models: str = "smallest"   # smallest | none | comma-separated file names/paths under models\
 
 
 def load_preset(dst_root: Path, src_root: Path) -> Preset:
@@ -106,7 +107,8 @@ def load_preset(dst_root: Path, src_root: Path) -> Preset:
                 layout=(c.get("layout") or "auto").strip().lower(),
                 budget_gb=float(c.get("budget_gb") or 0),
                 headroom_gb=float(c.get("headroom_gb") or 10),
-                path=str(f))
+                path=str(f),
+                models=(c.get("models") or "smallest").strip())
     return Preset()
 
 
@@ -251,6 +253,7 @@ class Plan:
     free: int
     headroom: int
     items: list[Item]
+    models: ModelPlan | None = None
 
 
 def fit_plan(items: list[Item], budget: int) -> int:
@@ -416,7 +419,249 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
     else:
         budget = max(free - headroom, 0) + credit
     fit_plan(items, budget)
-    return Plan(src_root, dst_root, layout, o.with_content, budget, free, headroom, items)
+    plan = Plan(src_root, dst_root, layout, o.with_content, budget, free, headroom, items)
+    # Models are fitted last, into what the index plan leaves of the budget. A model that does
+    # not fit is skipped with a warning; it never excludes an index and never fails the clone.
+    plan.models = plan_models(src_root, dst_root, preset, plan)
+    return plan
+
+
+# -- models (clone.conf models=) ----------------------------------------------
+# clone.conf [clone] models=:
+#   smallest (default)  the single smallest model in the source models\ (embedding model
+#                       directory, .llamafile or .gguf), plus what loads it
+#   none                copy no models
+#   name1, name2, ...   explicit files or embedding-model directories under models\
+# A model is fitted into the budget left after the index plan. It never excludes an index,
+# and a model problem (missing, does not fit, copy error) is a warning, never a clone failure.
+MODEL_WEIGHT_SUFFIXES = (".llamafile", ".llamafile.exe", ".gguf", ".onnx", ".safetensors", ".bin")
+
+
+@dataclass
+class ModelUnit:
+    name: str                     # path under models/, posix
+    main: str                     # the model file (drive-relative, posix) that decided "smallest"
+    files: list[str]              # drive-relative files of the model itself
+    size: int                     # bytes of the model file itself (decides "smallest")
+
+
+@dataclass
+class ModelPlan:
+    setting: str
+    action: str = "none"          # copy | up-to-date | skip | none
+    reason: str = ""
+    units: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)        # drive-relative, posix
+    companions: list[str] = field(default_factory=list)   # subset of files added to load the model
+    cost: int = 0                 # bytes still to copy (files already identical on target excluded)
+    remaining: int = 0            # budget left after the index plan
+    warnings: list[str] = field(default_factory=list)
+    status: str = ""              # filled in by the run: copied | up-to-date | skipped | failed
+
+
+def plan_used(p: Plan) -> int:
+    return sum(i.cost for i in p.items if i.action == "copy")
+
+
+def _files_under(base: Path) -> list[Path]:
+    out = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for fn in sorted(filenames):
+            f = Path(dirpath) / fn
+            if f.is_symlink() or not f.is_file() or fn.endswith(SKIP_SUFFIXES):
+                continue
+            if fn.lower() == "readme.md":
+                continue
+            out.append(f)
+    return out
+
+
+def _is_llamafile(name: str) -> bool:
+    n = name.lower()
+    return n.endswith(".llamafile") or n.endswith(".llamafile.exe")
+
+
+def find_llamafile_runtime(root: Path) -> Path | None:
+    """The llamafile runtime a .gguf needs, in the order Find-PrometheusExe looks."""
+    apps = Path(root) / "apps"
+    dirs = [apps / "kiwix-tools", apps]
+    if apps.is_dir():
+        dirs += sorted(d for d in apps.iterdir() if d.is_dir() and d.name != "_offline"
+                       and (d.name in ("windows", "windows-x86_64") or "-" in d.name))
+    for d in dirs:
+        for n in ("llamafile.exe", "llamafile"):
+            if (d / n).is_file():
+                return d / n
+    return None
+
+
+def model_units(src_root: Path) -> list[ModelUnit]:
+    """Models in the source models\\: each embedding model directory (models/embed/<name>/ with
+    embed.json) as one unit, and each .llamafile / .gguf as one unit. Other files are ignored."""
+    src_root = Path(src_root)
+    base = src_root / "models"
+    units: list[ModelUnit] = []
+    if not base.is_dir():
+        return units
+    rel = lambda f: f.relative_to(src_root).as_posix()  # noqa: E731
+    embed = base / "embed"
+    if embed.is_dir():
+        for d in sorted(p for p in embed.iterdir() if p.is_dir()):
+            if not (d / "embed.json").is_file():
+                continue
+            files = _files_under(d)
+            weights = [f for f in files if f.suffix.lower() in MODEL_WEIGHT_SUFFIXES]
+            main = max(weights or files, key=lambda f: f.stat().st_size)
+            units.append(ModelUnit(d.relative_to(base).as_posix(), rel(main),
+                                   [rel(f) for f in files], main.stat().st_size))
+    for f in _files_under(base):
+        if embed in f.parents:
+            continue
+        if "mmproj" in f.name.lower():
+            continue   # a projector, carried with its .gguf
+        if _is_llamafile(f.name) or f.suffix.lower() == ".gguf":
+            units.append(ModelUnit(f.relative_to(base).as_posix(), rel(f), [rel(f)], f.stat().st_size))
+    return units
+
+
+def _companions(src_root: Path, files: list[str]) -> list[str]:
+    """Files needed to load the chosen models: an mmproj next to a .gguf, and, when a .gguf is
+    chosen and no .llamafile model is, the llamafile runtime from apps\\."""
+    src_root = Path(src_root)
+    extra: list[str] = []
+    ggufs = [src_root / f for f in files if f.lower().endswith(".gguf")]
+    for g in ggufs:
+        for m in sorted(g.parent.glob("*")):
+            if m.is_file() and "mmproj" in m.name.lower() and m != g:
+                extra.append(m.relative_to(src_root).as_posix())
+    if ggufs and not any(_is_llamafile(f) for f in files):
+        rt = find_llamafile_runtime(src_root)
+        if rt is not None:
+            extra.append(rt.relative_to(src_root).as_posix())
+    return [x for i, x in enumerate(extra) if x not in files and x not in extra[:i]]
+
+
+def _explicit_units(src_root: Path, names: list[str], units: list[ModelUnit],
+                    mp: ModelPlan) -> list[ModelUnit]:
+    src_root = Path(src_root)
+    base = src_root / "models"
+    chosen: list[ModelUnit] = []
+    for raw in names:
+        n = raw.replace("\\", "/").strip().strip("/")
+        if n.lower().startswith("models/"):
+            n = n[len("models/"):]
+        if ".." in n.split("/"):
+            mp.warnings.append(f"models={raw}: not a path under models\\; ignored")
+            continue
+        hit = [u for u in units if u.name.lower() == n.lower()
+               or Path(u.name).name.lower() == n.lower()]
+        if not hit:
+            f = base / n
+            if f.is_file():   # an explicit companion-type file (e.g. tokenizer.json)
+                hit = [ModelUnit(n, f"models/{n}", [f"models/{n}"], f.stat().st_size)]
+        if not hit:
+            mp.warnings.append(f"models={raw}: not found under {base}")
+            continue
+        for u in hit:
+            if u not in chosen:
+                chosen.append(u)
+    return chosen
+
+
+def plan_models(src_root: Path, dst_root: Path, preset: Preset, plan: Plan) -> ModelPlan:
+    src_root, dst_root = Path(src_root), Path(dst_root)
+    setting = (preset.models or "smallest").strip()
+    mp = ModelPlan(setting=setting)
+    if setting.lower() == "none":
+        mp.reason = "models=none"
+        return mp
+    units = model_units(src_root)
+    if setting.lower() == "smallest":
+        if not units:
+            mp.action = "skip"
+            mp.reason = "no model in the source models\\"
+            return mp
+        chosen = [min(units, key=lambda u: (u.size, u.name))]
+    else:
+        chosen = _explicit_units(src_root, [x for x in setting.split(",") if x.strip()], units, mp)
+        if not chosen:
+            mp.action = "skip"
+            mp.reason = "none of the models= files exist in the source models\\"
+            return mp
+    mp.units = [u.name for u in chosen]
+    files: list[str] = []
+    for u in chosen:
+        files += [f for f in u.files if f not in files]
+    comp = _companions(src_root, files)
+    mp.files = files + comp
+    mp.companions = comp
+    todo = [f for f in mp.files
+            if not ((dst_root / f).is_file() and _same_file(src_root / f, dst_root / f))]
+    mp.cost = sum((src_root / f).stat().st_size for f in todo)
+    mp.remaining = max(plan.budget - plan_used(plan), 0)
+    if not todo:
+        mp.action = "up-to-date"
+        mp.reason = "target already has an identical copy"
+    elif mp.cost <= mp.remaining:
+        mp.action = "copy"
+    else:
+        mp.action = "skip"
+        mp.reason = (f"does not fit the budget: {_fmt(mp.cost)} > remaining "
+                     f"{_fmt(mp.remaining)} after the index plan")
+        mp.warnings.append("models: " + ", ".join(mp.units) + " " + mp.reason + "; skipped")
+    return mp
+
+
+def format_models(mp: ModelPlan) -> list[str]:
+    head = f"models (models={mp.setting}): {mp.action}"
+    if mp.units:
+        head += " " + ", ".join(mp.units)
+    if mp.action == "copy":
+        head += f" ({_fmt(mp.cost)} to copy; budget left after indexes {_fmt(mp.remaining)})"
+    if mp.reason:
+        head += f" - {mp.reason}"
+    lines = [head]
+    for f in mp.files:
+        lines.append(f"    {f}" + ("  (needed to load the model)" if f in mp.companions else ""))
+    lines += [f"    WARNING: {w}" for w in mp.warnings if not w.endswith("; skipped")]
+    return lines
+
+
+def carry_models(src_root: Path, dst_root: Path, mp: ModelPlan | None, log: Log) -> None:
+    """Copy the planned model files, SHA-256 verified, skipping identical target copies.
+    Warnings only: never changes the clone's exit code."""
+    if mp is None:
+        return
+    for w in mp.warnings:
+        log.warn(w)
+    if mp.action in ("none", "skip"):
+        mp.status = "skipped" if mp.action == "skip" else "none"
+        if mp.action == "skip" and not mp.warnings:
+            log.info(f"models: skipped ({mp.reason})")
+        return
+    if mp.action == "up-to-date":
+        mp.status = "up-to-date"
+        log.info(f"models: {', '.join(mp.units)} already identical on target")
+        return
+    src_root, dst_root = Path(src_root), Path(dst_root)
+    copied = same = 0
+    failed = []
+    for f in mp.files:
+        s, d = src_root / f, dst_root / f
+        try:
+            if d.is_file() and _same_file(s, d):
+                same += 1
+                continue
+            _copy_verified(s, d)
+            copied += 1
+        except (OSError, CloneError) as e:
+            failed.append(f)
+            log.warn(f"models: {f}: {e}; skipped (the clone continues)")
+    mp.status = "failed" if failed else "copied"
+    log.info(f"models (models={mp.setting}): copied {copied}, already identical {same}, "
+             f"failed {len(failed)} -> {dst_root}")
+
 
 
 def format_plan(p: Plan) -> str:
@@ -427,7 +672,11 @@ def format_plan(p: Plan) -> str:
                      _fmt(it.index_bytes) if it.index_bytes else "-", it.reason or it.note])
     w = [max(len(r[i]) for r in rows) for i in range(4)]
     lines = ["  ".join(c.ljust(w[i]) for i, c in enumerate(r[:4])) + "  " + r[4] for r in rows]
-    used = sum(i.cost for i in p.items if i.action == "copy")
+    used = plan_used(p)
+    if p.models is not None:
+        lines.extend(format_models(p.models))
+        if p.models.action == "copy":
+            used += p.models.cost
     lines.append(f"layout={p.layout} content={'copied if missing' if p.with_content else 'never copied'} "
                  f"budget={_fmt(p.budget)} planned={_fmt(used)} "
                  f"(target free {_fmt(p.free)}, headroom {_fmt(p.headroom)})")
@@ -821,6 +1070,77 @@ def summary(plan: Plan, items: list[Item], code: int) -> str:
     return "\n".join(lines)
 
 
+# Double-click launchers and the plain README in the drive root (repo root == drive root).
+ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt")
+# What the target needs to run the launchers and torch on its own: the whole scripts\ tree and the
+# installed portable drive tools (tools-manifest "dir": apps/python, apps/kiwix-tools,
+# apps/tesseract, apps/7zip). apps\_offline is carried + seeded by `torch clone` / chain
+# -SeedTarget; models\ and library\ are large data and not part of this step.
+DRIVE_TREES = ("scripts", "apps/python", "apps/kiwix-tools", "apps/tesseract", "apps/7zip")
+SKIP_DIRS = {"__pycache__"}
+SKIP_SUFFIXES = (".pyc", ".pyo", TMP_SUFFIX)
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return (a.stat().st_size == b.stat().st_size
+                and sha256_file(a) == sha256_file(b))
+    except OSError:
+        return False
+
+
+def _copy_verified(s: Path, d: Path) -> None:
+    """Copy s to d through a temp file; the temp copy must have the source's SHA-256."""
+    want = sha256_file(s)
+    d.parent.mkdir(parents=True, exist_ok=True)
+    tmp = d.with_name(d.name + TMP_SUFFIX)
+    shutil.copyfile(s, tmp)
+    if sha256_file(tmp) != want:
+        tmp.unlink(missing_ok=True)
+        raise CloneError(f"copy of {s} to {d} does not verify (sha256)")
+    replace_retry(tmp, d)
+
+
+def carry_drive_files(src_root: Path, dst_root: Path, log: Log) -> dict:
+    """Own clone step: copy the drive-root launchers + README.txt, scripts and the installed
+    portable tools from the source drive to the target drive. Incremental: a target file with
+    the same SHA-256 is skipped. Every copied file is verified by SHA-256. Nothing is deleted."""
+    src_root, dst_root = Path(src_root), Path(dst_root)
+    res = {"copied": 0, "skipped": 0, "failed": []}
+    pairs: list[tuple[Path, Path]] = []
+    for name in ROOT_FILES:
+        if (src_root / name).is_file():
+            pairs.append((src_root / name, dst_root / name))
+    for tree in DRIVE_TREES:
+        base = src_root / tree
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fn in sorted(filenames):
+                if fn.endswith(SKIP_SUFFIXES):
+                    continue
+                s = Path(dirpath) / fn
+                if s.is_symlink() or not s.is_file():
+                    continue
+                pairs.append((s, dst_root / s.relative_to(src_root)))
+    for s, d in pairs:
+        rel = s.relative_to(src_root).as_posix()
+        try:
+            if d.is_file() and _same_file(s, d):
+                res["skipped"] += 1
+                continue
+            _copy_verified(s, d)
+            res["copied"] += 1
+        except (OSError, CloneError) as e:
+            res["failed"].append(rel)
+            log.error(f"drive files: {rel}: {e}")
+    log.info(f"drive files (root launchers, README.txt, scripts\\, portable tools): "
+             f"copied {res['copied']}, already identical {res['skipped']}, "
+             f"failed {len(res['failed'])} -> {dst_root}")
+    return res
+
+
 def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     if not a.to:
         print("usage: index clone --to <target drive root> [--from <source drive root>] "
@@ -844,7 +1164,13 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
                           "items": [{"source": i.id, "action": i.action, "reason": i.reason,
                                      "copy_zim": i.copy_zim, "zim_bytes": i.zim_bytes,
                                      "index_bytes": i.index_bytes, "cost": i.cost}
-                                    for i in plan.items]}, indent=1))
+                                    for i in plan.items],
+                          "models": None if plan.models is None else {
+                              "setting": plan.models.setting, "action": plan.models.action,
+                              "reason": plan.models.reason, "units": plan.models.units,
+                              "files": plan.models.files, "companions": plan.models.companions,
+                              "cost": plan.models.cost, "remaining": plan.models.remaining,
+                              "warnings": plan.models.warnings}}, indent=1))
         return 0
     log.info("clone plan:\n" + format_plan(plan))
     if o.plan_only:
@@ -853,6 +1179,11 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     c = Cloner(plan, settings, log, discard=o.discard)
     code = c.run()
     log.info(summary(plan, plan.items, code))
+    # own step, whatever the index clone's exit code and whether any index was copied
+    drive = carry_drive_files(plan.src_root, plan.dst_root, log)
+    if drive["failed"] and code == 0:
+        code = 1
+    carry_models(plan.src_root, plan.dst_root, plan.models, log)   # warnings only
     if a.json:
         print(json.dumps([{"source": i.id, "status": i.status, "detail": i.detail,
                            "bytes": i.bytes_copied} for i in plan.items], indent=1))

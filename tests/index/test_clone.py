@@ -775,3 +775,105 @@ def test_cap_only_difference_is_stale(pair):
     plan, code, _ = pair.clone()
     assert code == 0 and by_id(plan, s.id).status == "copied"
     assert inspect_index(pair.target_index(s.id))["max_chunks"] == 32768
+
+
+def test_clone_copies_drive_root_launchers_and_readme(pair, monkeypatch, capsys):
+    """A successful clone also puts the drive-root double-click launchers and README.txt on the
+    target; --plan writes nothing; a stale target copy is replaced."""
+    from prometheus_index.clone import ROOT_FILES
+    pair.source("alpha", "alpha")
+    for i, name in enumerate(ROOT_FILES):
+        (pair.j.root / name).write_bytes(f"root file {i}\r\n".encode())
+    (pair.i.root / "README.txt").write_bytes(b"old readme\r\n")
+    monkeypatch.setattr(cli, "find_root", lambda *a, **k: pair.j.root)
+    monkeypatch.setattr(cli, "load_settings", lambda root: pair.j.settings)
+
+    assert cli.main(["clone", "--to", str(pair.i.root), "--headroom-gb", "0", "--plan"]) == 0
+    assert not (pair.i.root / "Start Library.bat").exists()
+    assert (pair.i.root / "README.txt").read_bytes() == b"old readme\r\n"
+
+    assert cli.main(["clone", "--to", str(pair.i.root), "--headroom-gb", "0"]) == 0
+    for name in ROOT_FILES:
+        assert (pair.i.root / name).read_bytes() == (pair.j.root / name).read_bytes(), name
+    assert "drive files (root launchers, README.txt" in capsys.readouterr().out
+
+
+def _drive_files_fixture(pair):
+    from prometheus_index.clone import ROOT_FILES
+    j = pair.j.root
+    for i, name in enumerate(ROOT_FILES):
+        (j / name).write_bytes(f"root file {i}\r\n".encode())
+    for rel, data in {
+        "scripts/torch.ps1": b"# torch\n",
+        "scripts/torch.cmd": b"@echo off\r\n",
+        "scripts/lib/drive-tools.ps1": b"# lib\n",
+        "scripts/prometheus_index/cli.py": b"# cli\n",
+        "scripts/prometheus_index/__pycache__/cli.cpython-310.pyc": b"pyc",
+        "apps/kiwix-tools/kiwix-serve.exe": b"kiwix-serve binary",
+        "apps/python/python.exe": b"python binary",
+        "apps/tesseract/tesseract.exe": b"tesseract binary",
+        "apps/7zip/7z.exe": b"7z binary",
+        "apps/_offline/python/python.zip": b"offline store (carried by torch clone)",
+        "models/mid/model.llamafile": b"large model",
+        "library/alpha_en.zim": b"zim",
+    }.items():
+        f = j / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+    return ROOT_FILES
+
+
+DRIVE_FILES_EXPECTED = (
+    "scripts/torch.ps1", "scripts/torch.cmd", "scripts/lib/drive-tools.ps1",
+    "scripts/prometheus_index/cli.py", "apps/kiwix-tools/kiwix-serve.exe",
+    "apps/python/python.exe", "apps/tesseract/tesseract.exe", "apps/7zip/7z.exe",
+)
+DRIVE_FILES_EXCLUDED = (
+    "scripts/prometheus_index/__pycache__/cli.cpython-310.pyc",
+    "apps/_offline/python/python.zip",
+)
+# models\mid\model.llamafile is not a drive file, but the default models=smallest model step
+# now copies it (see test_clone_models.py).
+
+
+def test_clone_carries_root_files_scripts_and_tools_with_empty_plan(pair, monkeypatch, capsys):
+    """The drive-files step runs even when no index is copied (empty plan), verifies by
+    SHA-256, skips identical files on rerun, replaces a stale copy, and --plan writes nothing."""
+    from prometheus_index.fsutil import sha256_file
+    root_files = _drive_files_fixture(pair)
+    monkeypatch.setattr(cli, "find_root", lambda *a, **k: pair.j.root)
+    monkeypatch.setattr(cli, "load_settings", lambda root: pair.j.settings)
+    i = pair.i.root
+    (i / "scripts").mkdir(parents=True, exist_ok=True)
+    (i / "scripts" / "torch.ps1").write_bytes(b"# stale torch\n")
+
+    assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0", "--plan"]) == 0
+    assert not (i / "Start Library.bat").exists() and not (i / "apps").exists()
+    assert (i / "scripts" / "torch.ps1").read_bytes() == b"# stale torch\n"
+
+    assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0"]) == 0   # no sources: empty plan
+    for rel in list(root_files) + list(DRIVE_FILES_EXPECTED):
+        assert sha256_file(i / rel) == sha256_file(pair.j.root / rel), rel
+    for rel in DRIVE_FILES_EXCLUDED:
+        assert not (i / rel).exists(), rel
+    out = capsys.readouterr().out
+    assert "drive files" in out and "failed 0" in out
+
+    assert (i / "models/mid/model.llamafile").read_bytes() == b"large model"   # models=smallest
+    # rerun: everything identical -> nothing copied
+    assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "copied 0," in out
+    assert "models: mid/model.llamafile already identical on target" in out
+
+
+def test_clone_carries_drive_files_when_index_clone_fails(pair, monkeypatch):
+    """The drive-files step does not depend on the index clone's exit code."""
+    from prometheus_index import clone as clonemod
+    root_files = _drive_files_fixture(pair)
+    monkeypatch.setattr(cli, "find_root", lambda *a, **k: pair.j.root)
+    monkeypatch.setattr(cli, "load_settings", lambda root: pair.j.settings)
+    monkeypatch.setattr(clonemod.Cloner, "run", lambda self: 4)
+    assert cli.main(["clone", "--to", str(pair.i.root), "--headroom-gb", "0"]) == 4
+    for rel in list(root_files) + list(DRIVE_FILES_EXPECTED):
+        assert (pair.i.root / rel).read_bytes() == (pair.j.root / rel).read_bytes(), rel

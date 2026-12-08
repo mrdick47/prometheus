@@ -250,11 +250,12 @@ if ($CloneTo) {
     W "PLAN OK: $($copy.Count) copies, $planned B"
     if (-not $SelfTest) {
         Step 8 'clone' (($copy | ForEach-Object { $_.source }) -join ',')
-        if ($copy.Count) {
-            $null = Idx @('clone', '--to', $CloneTo, '--priority', 'low')
-            $st.exit_codes['8-clone'] = $script:rc; Save-Status
-            if ($script:rc -ne 0) { Stop-Chain "clone exit $script:rc" }
-        } else { W 'nothing to copy' }
+        # always run the clone: even with no indexes to copy it carries the drive-root
+        # launchers, README.txt, scripts\ and the portable tools to the target (own step)
+        if (-not $copy.Count) { W 'nothing to copy (the clone still carries the drive files)' }
+        $null = Idx @('clone', '--to', $CloneTo, '--priority', 'low')
+        $st.exit_codes['8-clone'] = $script:rc; Save-Status
+        if ($script:rc -ne 0) { Stop-Chain "clone exit $script:rc" }
         Step 9 'verify-target' $CloneTo
         if (-not (Verify @('all', '--drive', $CloneTo) '9-verify-target')) {
             $st.state = 'finished-with-failures'; $st.message = "target verify failures on $CloneTo (see chain.log)"

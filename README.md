@@ -38,6 +38,51 @@ works even where script execution is blocked. `.\scripts\torch.ps1 <verb>` is th
 scripts find the drive root from their own location: run the copy on the drive you want to act on
 (or pass `-Drive`).
 
+**Double-click launchers (Windows).** On Windows, run Prometheus by double-clicking a `.bat` file
+in File Explorer. Each launcher runs its PowerShell script with `-ExecutionPolicy Bypass`, so it
+works from any drive letter and where script execution is blocked, and passes arguments through.
+If the script exits with an error, the window shows the exit code and waits for a key (`pause`) so
+it doesn't vanish; a clean exit (exit code 0) closes it.
+
+*Drive root (day to day).* The repo root is the drive root, so these sit next to `library\` on the
+drive, with a short plain-text `README.txt`:
+
+| File | Does | Runs |
+| --- | --- | --- |
+| `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
+| `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
+| `Start AI.bat` | Start the RAG search API -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start` |
+| `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
+| `README.txt` | This short guide, in plain text | |
+
+Each root launcher runs
+`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\torch.ps1" <verb> %*`, so every
+script still lives in one copy, in `scripts\`.
+
+*`scripts\` (supplemental).* Less frequent jobs have a `.bat` next to their `.ps1`:
+`index.bat`, `clone-drive.bat`, `update.bat`, `start-auto.bat`, `install-schedule.bat` and
+`uninstall-schedule.bat`; for `torch` itself, `torch.cmd`. Each runs
+`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0<name>.ps1" %*`. The daily actions
+above are only in the drive root, not duplicated here (`torch seed` and `torch tools ...` are
+`torch` verbs, so run them through `torch.cmd`). Running a `.ps1` directly, e.g.
+`powershell -ExecutionPolicy Bypass -File .\scripts\update.ps1`, stays available as the advanced way.
+
+*Cloning to another drive* (`torch clone -To I:\`, `index clone`, `clone-drive`, and a chain with
+`-CloneTo`) always runs a separate **drive-files step** whenever a target drive is given. It runs
+whatever the index clone's exit code is and even when no index is copied (an empty plan, or a
+chain with nothing to copy); `--plan` still writes nothing. It copies, from the source drive to the
+target drive:
+
+- the drive-root launchers and `README.txt`;
+- all of `scripts\` (including `lib\` and `prometheus_index`);
+- the installed portable drive tools the launchers and `torch` use: `apps\python`,
+  `apps\kiwix-tools`, `apps\tesseract`, `apps\7zip`.
+
+It is incremental: a target file with the same SHA-256 is skipped, and every copied file is
+verified by SHA-256. Nothing on the target is deleted. `apps\_offline` (the tools store, about
+2 GB) is still carried and seeded by `torch clone` / chain `-SeedTarget` as before. ZIMs, models
+(llamafile) and `config\` are not part of this step.
+
 The front door was called `prom` (`prom.cmd` / `prom.ps1`) until 2026-11-30; it is now `torch`
 with the same verbs and options, and a deploy removes the old names so only one front door exists.
 
@@ -218,8 +263,9 @@ Rules of thumb:
   a drive set that always travels together.
 - The clone **budget** is I: free space minus `headroom_gb` (25 GiB) unless `budget_gb` is set.
   When the budget runs out, sources earlier in `sources=` win.
-- I: currently has no `scripts\` or `config\`; serve or clone it from J:'s scripts with
-  `-Drive I:\` / `-To I:\`.
+- A clone from J: gives I: the same `scripts\`, drive-root launchers, `README.txt` and installed
+  portable tools (drive-files step above), so I: runs on its own on any PC. I: has no `config\`
+  of its own unless it is copied separately; without it the defaults apply.
 
 Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db + seg-*.vec/.rec) ·
 `models\embed|low|mid|high` · `apps\` portable kiwix/llamafile · `maps\` world OSM tiles + viewer ·
@@ -295,6 +341,21 @@ source has a J: index the clone skips it). `gutenberg_en_all` stays on J: only (
 not on I:). Deploys never copy `config\`: the drive file changes in its own approved step
 ([Changing a drive's clone.conf](#changing-a-drives-cloneconf)). One-off overrides:
 `index.ps1 clone --headroom-gb N --layout X` (not via `torch clone`).
+
+**Models (`models=` in `clone.conf`).** After the index clone, the clone copies models from the
+source `models\` in a separate step. `models=smallest` (the default, also when the key is
+missing) picks the single smallest model on the source: an embedding model directory
+`models\embed\<name>\`, a `.llamafile` or a `.gguf` in `models\low|mid|high\`. It also copies what
+Start AI needs to load it: the whole embedding-model directory (`embed.json`, `model.onnx`,
+`tokenizer.json`, needed by RAG search, which `Start AI.bat` starts), an `mmproj` next to a
+`.gguf`, and, for a `.gguf` with no `.llamafile`, the llamafile runtime in `apps\`. `models=none`
+copies no models. A comma-separated list of file names or paths under `models\` (for example
+`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. The model counts
+toward the clone budget after the planned indexes; if it does not fit, the clone logs a warning
+and skips it, and the clone's exit code does not change. Every model file is checked by SHA-256,
+and a target that already has an identical copy is skipped. `--plan` shows the model and writes
+nothing. A `models=` key does not change the deployed `J:\config\clone.conf` until its own
+approved config change.
 
 Copies are checksummed and resumable; re-run the same command after an interruption. A changed
 index (new extractor, cap, chunks, bytes or errors) is re-copied. ZIMs are copied only with
@@ -523,13 +584,15 @@ GPU); `scripts\start-auto.ps1` picks one from RAM/GPU. The library never depends
 ## Deploying changes to POSEIDON
 
 Changes reach `J:\scripts` only through a merged PR and an approved deploy. **The deploy set is
-`scripts\` only.** `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
+`scripts\` plus exactly five drive-root files, by name: `Start Library.bat`, `Stop Library.bat`,
+`Start AI.bat`, `Search.bat` and `README.txt`.** Those five use the same deploy steps as
+`scripts\` (backup, SHA-256 check against the git blob, log). `config\` (clone.conf, index.conf, host.conf, prometheus.conf) is never
 copied by a deploy, so the drive's own settings (for example `J:\config\clone.conf` with
 `layout=standalone`, `headroom_gb=25` and its source list) are never overwritten.
 
 1. Merge on GitHub; note the merge SHA.
 2. List the files to copy, and the files the PR renamed away or deleted, and check both lists:
-   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/`
+   `python -m prometheus_index.deployguard files <path>...` refuses anything outside `scripts/` and those five root files
    (the same rule covers removals: a deploy never deletes outside `J:\scripts`).
 3. Back up all of `J:\scripts` to `J:\run\deploy-backup-<date>-pre-<sha>\` and hash-check the copy.
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
@@ -594,7 +657,9 @@ against a byte-exact copy of the deployed file (`tests/index/fixtures/`).
   [docs/QUICKSTART.md](docs/QUICKSTART.md) · [tests/README.md](tests/README.md).
 - Older launchers (still supported): `start-library.ps1|.sh`, `start-ai.ps1|.sh <low|mid|high>`,
   `start-auto.ps1|.sh`, `stop.ps1|.sh`, `clone-drive(.ps1)`, `index(.ps1)`, `update(.ps1)`,
-  `install-schedule(.ps1)`. Raw commands if no script runs:
+  `install-schedule(.ps1)`; on Windows they have double-click `.bat` launchers in the drive root
+  (daily use) or beside them in `scripts\` (see Quick start).
+  Raw commands if no script runs:
   `apps\windows-x86_64\kiwix-serve.exe --port 8080 J:\library\*.zim` (Linux:
   `./apps/linux-x86_64/kiwix-serve --port 8080 library/*.zim`), and
   `models\mid\<model>.llamafile --server --nobrowser --host 127.0.0.1 --port 8081`.

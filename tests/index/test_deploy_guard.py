@@ -140,3 +140,14 @@ def test_readme_deploy_section_keeps_config_out():
     assert "scripts\\" in sec and "never" in sec.lower() and "config" in sec
     assert "deployguard" in sec
     assert re.search(r"-HeadroomGB.*separate|separate.*-HeadroomGB", readme, flags=re.S)
+
+
+def test_deploy_set_allows_exactly_the_five_drive_root_files():
+    five = ["Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt"]
+    assert g.outside_deploy_set(five) == []
+    assert g.outside_deploy_set(["./Start Library.bat"]) == []
+    assert g.main(["files", *five, "scripts/torch.ps1"]) == 0
+    other_root = ["README.md", "Search.cmd", "Start.bat", "readme.txt", "docs/README.txt",
+                  "Start Library.bat.bak"]
+    assert g.outside_deploy_set(other_root) == other_root
+    assert g.main(["files", "README.md"]) == 1

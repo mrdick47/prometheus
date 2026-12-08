@@ -678,12 +678,64 @@ copied by a deploy, so the drive's own settings (for example `J:\config\clone.co
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
    against the git blob (SHA-256 of the file = SHA-256 of `git show <sha>:<path>`). Then delete
    the renamed-away or deleted files from `J:\scripts`, so an old name cannot keep working.
+4a. Missing config files: run `python -m prometheus_index.deployguard ensure-config <drive root>`
+   (`--plan` lists only). It creates each of `config\prometheus.conf`, `clone.conf`, `host.conf`,
+   `index.conf` and `sources.conf` that the drive lacks from the repo default in
+   `scripts\defaults\`, logs each created file, and never overwrites an existing one (see
+   [Missing files are generated](#missing-files-are-generated)).
 5. Venv changes (new pip pins, e.g. `requirements-ocr.txt`) and drive tools (`torch tools fetch`,
    `torch seed` / `torch tools update`, which write only under `apps\`) only when the deploy plan
    lists them.
 6. Smoke test: `torch status`, `torch jobs`, `torch verify <one source>`, `torch help`,
    `torch kiwix status`.
 7. Roll back by copying the backup folder over `J:\scripts` and deleting the files the deploy added.
+
+### Missing files are generated
+
+Richard, 2026-12-08: "If there are ever any missing files, they should be generated new." When a
+config file the launchers or tools read is missing on a drive, it is created fresh and the
+creation is logged. It is never a silent fallback, and an existing file is never overwritten, so
+a drive's own settings stay. The repo default is kept in `scripts\defaults\` (the same content
+as the repo's `config\`; a test keeps the two equal).
+
+- **Deploy:** after copying `scripts\`, run `python -m prometheus_index.deployguard ensure-config <drive root>`.
+  It prints one line per missing file and a summary with counts per outcome (`created`,
+  `already present`, `kept existing`, `skipped`, `no default`); under `--plan` the lines say
+  `would create` and nothing is written.
+- **Start scripts:** `Initialize-Prometheus` (PowerShell) and `prometheus_init` (shell) restore
+  missing files before reading `prometheus.conf`, so `Start AI.bat`, `torch ai start` and the other
+  launchers no longer stop with "config not found". The shell start scripts call
+  `deployguard ensure-config`; without Python they use a hard link (`ln`) from a `mktemp` temp
+  file, which also fails when the target exists. The creation lines are written after the log
+  file is set, so they are in `run\logs\prometheus.log` too. Before this, a missing
+  `prometheus.conf` also crashed the logger under StrictMode (`$script:PROMETHEUS_LOG_FILE` not
+  set yet); logging now falls back to the console.
+- **Clone:** after the drive-files step, each config file the target lacks is created. It is
+  seeded from the **source drive's own `config\<name>`** when the source has one, and from the
+  repo default in `scripts\defaults\` otherwise; the log says which one was used. So a clone
+  target gets the source drive's `clone.conf` (for example I:, a copy of J:'s plus `models=all`)
+  rather than the repo default. `clone --plan` lists the configs it would create.
+- **Never overwrite:** each new file is written to a uniquely named temp file and then placed
+  only if the target is still absent: a hard link (`os.link`), or, on file systems without hard
+  links (exFAT), `os.rename` on Windows (which fails when the target exists) or
+  `renameat2(RENAME_NOREPLACE)` on Linux. When neither is available the file is skipped and
+  logged. The PowerShell start scripts use `[IO.File]::Move` without overwrite. The temp file is
+  removed on every path.
+
+### GPU offload for llamafile
+
+llamafile 0.10.7's docs (`docs/support.md`) say owners of NVIDIA and AMD cards need `-ngl 999` to
+enable maximum offloading, Apple Metal offloads by default, and llamafile silently falls back to
+the CPU when no GPU backend can be set up. `LLAMAFILE_ARGS` stays `--server --nobrowser`; the
+start scripts add `-ngl 999` themselves:
+
+- `LLAMAFILE_GPU_OFFLOAD=auto` (default): add `-ngl 999` when this computer has a GPU llamafile
+  can use (an NVIDIA GPU found by nvidia-smi or the Windows display registry, or a discrete
+  AMD/Radeon/NVIDIA or Intel Arc GPU, or an Apple Silicon GPU). CPU-only hosts get no `-ngl` and
+  start as before.
+- `always`: always add `-ngl 999`. `never`: never add it.
+- If `LLAMAFILE_ARGS` already sets `-ngl`, `--gpu-layers`, `--n-gpu-layers`, `--gpu` or `--cpu`,
+  in any form (`-ngl 0` and `--gpu=disabled` included), nothing is added, even with `always`. The llamafile start line in `prometheus.log` says whether GPU offload was added.
 
 ### Changing a drive's clone.conf
 

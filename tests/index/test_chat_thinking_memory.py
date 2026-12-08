@@ -676,6 +676,10 @@ def test_clone_cli_plan_and_run_respect_chat_data(tmp_path, monkeypatch):
     assert (i / "data" / "chat" / "memory.json").read_text(encoding="utf-8") == '{"facts": ["I own this"]}'
     (j / "config" / "clone.conf").write_text("[clone]\nmodels=none\nchat_data=copy-missing\n",
                                              encoding="utf-8")
+    # the first run seeded the target's missing clone.conf from the source drive's; the target's
+    # own clone.conf wins from then on, so set chat_data there too
+    (i / "config" / "clone.conf").write_text("[clone]\nmodels=none\nchat_data=copy-missing\n",
+                                             encoding="utf-8")
     assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0", "--plan"]) == 0
     assert not (i / "data" / "chat" / "history").exists()                      # --plan writes nothing
     assert cli.main(["clone", "--to", str(i), "--headroom-gb", "0"]) == 0

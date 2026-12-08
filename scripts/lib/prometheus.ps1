@@ -4,6 +4,10 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'process-tree.ps1')   # Stop-ProcessTree (shared with torch.ps1)
+# host.conf helpers at the library's top level, so they live in the scope of the script that
+# dot-sources this library. Dot-sourced inside Initialize-Prometheus they were gone once that
+# function returned ("Test-PrometheusAiPermitted is not recognized" in start-ai.ps1).
+. (Join-Path $PSScriptRoot 'hostconf.ps1')
 
 function Get-PrometheusRoot {
     if ($env:PROMETHEUS_ROOT) {
@@ -22,7 +26,10 @@ function Write-PrometheusLog {
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $line = "[$ts] [$Level] $Message"
     Write-Host $line
-    if ($script:PROMETHEUS_LOG_FILE) {
+    # Safe under StrictMode when no log file is set yet (e.g. while reporting a missing
+    # config): the line still goes to the console.
+    $logFileVar = Get-Variable -Name PROMETHEUS_LOG_FILE -Scope Script -ErrorAction SilentlyContinue
+    if ($logFileVar -and $logFileVar.Value) {
         $dir = Split-Path -Parent $script:PROMETHEUS_LOG_FILE
         if (-not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -35,6 +42,60 @@ function Exit-PrometheusError {
     param([string]$Message)
     Write-PrometheusLog -Level ERROR -Message $Message
     exit 1
+}
+
+# Richard, 2026-12-08: "If there are ever any missing files, they should be generated new."
+# Config files the launchers and tools read, with the repo default kept in scripts\defaults\
+# (scripts\ is deployed, config\ is not). A missing file is created from its default and logged;
+# an existing file is never overwritten.
+$script:PROMETHEUS_CONFIG_FILES = @("prometheus.conf", "clone.conf", "host.conf", "index.conf", "sources.conf")
+
+# Lines logged before the log file is set (Initialize-PrometheusRuntime); flushed after it.
+$script:PROMETHEUS_PENDING_LOG = @()
+
+function Restore-PrometheusMissingConfigs {
+    $defaults = Join-Path (Split-Path -Parent $PSScriptRoot) "defaults"
+    $configDir = Join-Path $script:PROMETHEUS_ROOT "config"
+    $script:PROMETHEUS_PENDING_LOG = @()
+    foreach ($name in $script:PROMETHEUS_CONFIG_FILES) {
+        $target = Join-Path $configDir $name
+        if (Test-Path -LiteralPath $target) { continue }
+        $source = Join-Path $defaults $name
+        if (-not (Test-Path -LiteralPath $source)) {
+            $script:PROMETHEUS_PENDING_LOG += "config\$name is missing and there is no default in $defaults"
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $configDir)) {
+            New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+        }
+        # Copy to a temp name with a unique suffix, then move it into place. [IO.File]::Move
+        # without overwrite fails when the target exists (on Windows also on exFAT), so a
+        # file that appears meanwhile is kept. A failure here never stops Initialize.
+        $tmp = "$target.new-$([guid]::NewGuid().ToString('N'))"
+        try {
+            Copy-Item -LiteralPath $source -Destination $tmp -ErrorAction Stop
+            [System.IO.File]::Move($tmp, $target)
+            $script:PROMETHEUS_PENDING_LOG += "config\$name was missing: created it from the repo default (scripts\defaults\$name)"
+        }
+        catch {
+            if (Test-Path -LiteralPath $target) {
+                $script:PROMETHEUS_PENDING_LOG += "config\$name appeared meanwhile: kept the existing file"
+            }
+            else {
+                $script:PROMETHEUS_PENDING_LOG += "config\$name is missing and could not be created: $($_.Exception.Message)"
+            }
+        }
+        finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Write-PrometheusPendingLog {
+    foreach ($m in @($script:PROMETHEUS_PENDING_LOG)) {
+        Write-PrometheusLog -Level INFO -Message $m
+    }
+    $script:PROMETHEUS_PENDING_LOG = @()
 }
 
 function Read-PrometheusConfig {
@@ -549,9 +610,11 @@ function Start-PrometheusLlamafileOnce {
     if ($script:LLAMAFILE_ARGS) {
         $argTokens = $script:LLAMAFILE_ARGS.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
     }
-    $launchArgs = $extra + $argTokens + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
+    $gpuArgs = @(Get-PrometheusGpuOffloadArgs -ArgTokens $argTokens)
+    $launchArgs = $extra + $argTokens + $gpuArgs + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
     $log = Join-Path $script:LOG_DIR "llamafile.log"
-    Write-PrometheusLog -Level INFO -Message "starting llamafile tier=$($script:SELECTED_TIER) kind=$($script:MODEL_KIND) port=$($script:LLAMAFILE_PORT) model=$($script:MODEL_BIN)"
+    $gpuNote = if ($gpuArgs.Count -gt 0) { "GPU offload $($gpuArgs -join ' ')" } else { "no -ngl (CPU, or set in LLAMAFILE_ARGS)" }
+    Write-PrometheusLog -Level INFO -Message "starting llamafile tier=$($script:SELECTED_TIER) kind=$($script:MODEL_KIND) port=$($script:LLAMAFILE_PORT) model=$($script:MODEL_BIN); $gpuNote"
     Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $launchArgs | Out-Null
     if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:LLAMAFILE_PID_FILE) {
         return "up"
@@ -563,6 +626,59 @@ function Start-PrometheusLlamafileOnce {
     }
     Write-PrometheusLog -Level ERROR -Message "llamafile failed to start; see $log. The library is unaffected."
     return "failed"
+}
+
+# Full GPU offload for llamafile 0.10.7. Its docs (docs/support.md) say NVIDIA and AMD owners
+# need "-ngl 999" to enable maximum offloading (Apple Metal offloads by default), and that
+# llamafile silently falls back to the CPU when no GPU backend can be set up.
+# LLAMAFILE_GPU_OFFLOAD in config\prometheus.conf: auto (default) | always | never.
+$script:LLAMAFILE_GPU_OFFLOAD_ARGS = @("-ngl", "999")
+
+function Test-PrometheusLlamafileArgsSetGpu {
+    # Pure: true when one of the tokens already chooses GPU layers or the backend, in any form:
+    # "-ngl 0", "-ngl=999", "--gpu-layers=0", "--n-gpu-layers", "--gpu disabled", "--gpu=auto",
+    # "-c", "--cpu".
+    param([string[]]$Tokens)
+    foreach ($t in $Tokens) {
+        $k = ($t -split '=', 2)[0].ToLower().Replace('_', '-')
+        if ($k -in @("-ngl", "--gpu-layers", "--n-gpu-layers", "--gpu", "-c", "--cpu")) { return $true }
+    }
+    return $false
+}
+
+function Get-PrometheusGpuOffloadDecision {
+    # Pure decision. Mode = LLAMAFILE_GPU_OFFLOAD; GpuTier = $true when the selected tier runs
+    # on a GPU (NVIDIA VRAM > 0 or a detected GPU); ArgTokens = the LLAMAFILE_ARGS tokens.
+    # Returns @("-ngl", "999") only when Mode is always, or Mode is auto and GpuTier is true;
+    # never when the tokens already set a GPU option, and never for Mode never.
+    param([string]$Mode, [bool]$GpuTier, [string[]]$ArgTokens = @())
+    $m = ($Mode + "").Trim().ToLower()
+    if ($m -eq "always") { }
+    elseif ($m -eq "auto") { if (-not $GpuTier) { return @() } }
+    else { return @() }
+    if (Test-PrometheusLlamafileArgsSetGpu -Tokens $ArgTokens) { return @() }
+    return $script:LLAMAFILE_GPU_OFFLOAD_ARGS
+}
+
+function Test-PrometheusGpuTierDetected {
+    # $true when NVIDIA VRAM > 0 or a discrete / Apple GPU is detected.
+    if ((Get-PrometheusNvidiaVramGb) -gt 0) { return $true }
+    Get-PrometheusGpu
+    return ($script:PROMETHEUS_HAS_DISCRETE_GPU -eq 1)
+}
+
+function Get-PrometheusGpuOffloadArgs {
+    param([string[]]$ArgTokens = @())
+    $mode = "auto"
+    if (Get-Variable -Name LLAMAFILE_GPU_OFFLOAD -Scope Script -ErrorAction SilentlyContinue) {
+        $v = [string](Get-Variable -Name LLAMAFILE_GPU_OFFLOAD -Scope Script -ValueOnly)
+        if ($v) { $mode = $v.Trim().ToLower() }
+    }
+    if ($mode -notin @("auto", "always", "never")) {
+        Write-PrometheusLog -Level WARN -Message "LLAMAFILE_GPU_OFFLOAD=$mode is not auto, always or never; using auto"
+        $mode = "auto"
+    }
+    return @(Get-PrometheusGpuOffloadDecision -Mode $mode -GpuTier (Test-PrometheusGpuTierDetected) -ArgTokens $ArgTokens)
 }
 
 function Get-PrometheusNextTier {
@@ -729,17 +845,15 @@ function Stop-PrometheusAll {
 
 function Initialize-Prometheus {
     $script:PROMETHEUS_ROOT = Get-PrometheusRoot
+    Restore-PrometheusMissingConfigs
+    if (-not (Test-Path -LiteralPath (Join-Path $script:PROMETHEUS_ROOT "config\prometheus.conf"))) {
+        Write-PrometheusPendingLog   # say what was created or skipped before failing
+    }
     Read-PrometheusConfig
     Set-PrometheusDefaults
     Initialize-PrometheusRuntime
-    $hostconfLib = Join-Path $script:PROMETHEUS_ROOT "scripts\lib\hostconf.ps1"
-    if (Test-Path -LiteralPath $hostconfLib) {
-        . $hostconfLib
-        Read-PrometheusHostConf
-        Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
-        Write-PrometheusLog -Level INFO -Message "host: $(Get-PrometheusHostname) (host.conf section $($script:HOSTCONF_SECTION))"
-    }
-    else {
-        Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
-    }
+    Write-PrometheusPendingLog   # config lines from before the log file was set
+    Read-PrometheusHostConf
+    Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
+    Write-PrometheusLog -Level INFO -Message "host: $(Get-PrometheusHostname) (host.conf section $($script:HOSTCONF_SECTION))"
 }

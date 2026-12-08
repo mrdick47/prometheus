@@ -18,4 +18,11 @@ Copying to another drive with the clone also copies these launchers, this README
 the scripts folder and the drive's portable tools, so the other drive works on its own.
 Saved chats and the AI chat Memory list stay on this drive (data folder). Copying to
 another drive does not copy them unless clone.conf says chat_data=copy-missing.
+If a config file in the config folder is missing, the start scripts and the deploy
+create it from the default in scripts\defaults and say so. When copying to another
+drive, the clone uses this drive's own config file first if it has one. Your own
+config files are never overwritten.
+On a computer with a GPU, the AI model is started with full GPU offload (-ngl 999).
+Computers without a GPU are not given that option. LLAMAFILE_GPU_OFFLOAD in
+config\prometheus.conf sets this (auto, always, never).
 The full manual is README.md.

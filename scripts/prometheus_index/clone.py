@@ -1243,6 +1243,14 @@ def carry_chat_data(src_root: Path, dst_root: Path, mode: str, log: Log) -> dict
     return res
 
 
+def _missing_target_configs(plan) -> list[dict]:
+    """Config files missing on the clone target that the clone would create, and from where."""
+    from .deployguard import ensure_configs
+    return [{"name": r.name, "from": r.origin}
+            for r in ensure_configs(plan.dst_root, plan_only=True, source_root=plan.src_root)
+            if r.status in ("would-create", "no-default")]
+
+
 def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     if not a.to:
         print("usage: index clone --to <target drive root> [--from <source drive root>] "
@@ -1273,7 +1281,8 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
                               "files": plan.models.files, "companions": plan.models.companions,
                               "cost": plan.models.cost, "remaining": plan.models.remaining,
                               "warnings": plan.models.warnings},
-                          "chat_data": load_preset(plan.dst_root, plan.src_root).chat_data},
+                          "chat_data": load_preset(plan.dst_root, plan.src_root).chat_data,
+                          "configs": _missing_target_configs(plan)},
                          indent=1))
         return 0
     log.info("clone plan:\n" + format_plan(plan))
@@ -1282,6 +1291,12 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
              + (" (per-drive, not copied)" if chat_mode == "skip" else
                 " (copies only chats and memory the target lacks; never overwrites)"))
     if o.plan_only:
+        # list the target's missing config files the clone would create (nothing is written)
+        from .deployguard import describe_config_result, ensure_configs
+        for r in ensure_configs(plan.dst_root, plan_only=True, source_root=plan.src_root):
+            line = describe_config_result(r, " on the target")
+            if line:
+                log.info(line)
         log.info("plan only (--plan): nothing was written")
         return 0
     c = Cloner(plan, settings, log, discard=o.discard)
@@ -1291,6 +1306,16 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     drive = carry_drive_files(plan.src_root, plan.dst_root, log)
     if drive["failed"] and code == 0:
         code = 1
+    # missing config files on the target are created fresh (Richard, 2026-12-08), seeded from
+    # the source drive's own config first and from the repo defaults (scripts/defaults, carried
+    # above) otherwise; an existing config on the target is never overwritten
+    from .deployguard import describe_config_result, ensure_configs, summarize_config_results
+    results = ensure_configs(plan.dst_root, source_root=plan.src_root)
+    for r in results:
+        line = describe_config_result(r, " on the target")
+        if line:
+            (log.warn if r.status in ("skipped", "no-default") else log.info)(line)
+    log.info(summarize_config_results(results) + " on the target")
     carry_models(plan.src_root, plan.dst_root, plan.models, log)   # warnings only
     chat = carry_chat_data(plan.src_root, plan.dst_root, chat_mode, log)
     if chat["failed"] and code == 0:

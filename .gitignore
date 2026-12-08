@@ -63,6 +63,9 @@ chroma.sqlite3
 !/apps/README.md
 /iso/**
 !/iso/README.md
+# Per-drive user data (chat history and memory): never in git
+/data/**
+!/data/README.md
 
 # Editors and OS
 .DS_Store

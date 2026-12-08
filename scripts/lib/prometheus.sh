@@ -88,18 +88,19 @@ prometheus_restore_missing_configs() {
     while IFS= read -r line; do
       [[ -n "${line}" ]] && PROMETHEUS_PENDING_LOG+=("${line}")
     done <<<"${out}"
-    # exit 0, or 1 when a file was skipped or has no default: both are reported, never retried
-    # with another method. Other exit codes mean Python itself failed: use hard links.
-    if [[ "${rc}" -eq 0 || "${rc}" -eq 1 ]]; then
+    # exit 0, or 3 when a file was skipped or has no default: both are reported, never retried
+    # with another method. Exit 1 (python could not load the module) and other codes mean
+    # ensure-config did not run: use hard links.
+    if [[ "${rc}" -eq 0 || "${rc}" -eq 3 ]]; then
       return
     fi
-    PROMETHEUS_PENDING_LOG+=("ensure-config exited ${rc}; trying hard links instead")
+    PROMETHEUS_PENDING_LOG+=("WARN ensure-config exited ${rc}; trying hard links instead")
   fi
   for name in "${PROMETHEUS_CONFIG_FILES[@]}"; do
     target="${PROMETHEUS_ROOT}/config/${name}"
     [[ -e "${target}" ]] && continue
     if [[ ! -f "${defaults}/${name}" ]]; then
-      PROMETHEUS_PENDING_LOG+=("config/${name} is missing and there is no default in ${defaults}")
+      PROMETHEUS_PENDING_LOG+=("WARN config/${name} is missing and there is no default in ${defaults}")
       continue
     fi
     mkdir -p "${PROMETHEUS_ROOT}/config"
@@ -115,7 +116,7 @@ prometheus_restore_missing_configs() {
     elif [[ -e "${target}" ]]; then
       PROMETHEUS_PENDING_LOG+=("config/${name} appeared meanwhile: kept the existing file")
     else
-      PROMETHEUS_PENDING_LOG+=("config/${name} is missing and was not created: hard links are not supported here; nothing was overwritten")
+      PROMETHEUS_PENDING_LOG+=("WARN config/${name} is missing and was not created: hard links are not supported here; nothing was overwritten")
     fi
     rm -f -- "${tmp}"
   done
@@ -123,8 +124,15 @@ prometheus_restore_missing_configs() {
 
 prometheus_flush_pending_log() {
   local line
+  local level
   for line in "${PROMETHEUS_PENDING_LOG[@]:-}"; do
-    [[ -n "${line}" ]] && prometheus_log INFO "${line}"
+    [[ -n "${line}" ]] || continue
+    level=INFO
+    if [[ "${line}" = "WARN "* ]]; then
+      level=WARN
+      line="${line#WARN }"
+    fi
+    prometheus_log "${level}" "${line}"
   done
   PROMETHEUS_PENDING_LOG=()
 }
@@ -161,7 +169,7 @@ prometheus_apply_defaults() {
   KIWIX_HEALTH_PATH="${KIWIX_HEALTH_PATH:-/}"
   LLAMAFILE_PORT="${LLAMAFILE_PORT:-8081}"
   LLAMAFILE_HEALTH_PATH="${LLAMAFILE_HEALTH_PATH:-/v1/models}"
-  LLAMAFILE_ARGS="${LLAMAFILE_ARGS:---server --nobrowser}"
+  LLAMAFILE_ARGS="${LLAMAFILE_ARGS:---server}"
   RAG_PORT="${RAG_PORT:-8082}"
   RAG_HEALTH_PATH="${RAG_HEALTH_PATH:-/}"
   RAG_SERVER="${RAG_SERVER:-}"
@@ -663,6 +671,56 @@ prometheus_resolve_tier_model() {
   return 1
 }
 
+# Flags that older llamafile versions accepted and the pinned llamafile 0.10.7 rejects with
+# "error: invalid argument: <flag>". Checked against the 0.10.7 source (llamafile/args.cpp):
+# --server, --chat and --cli are its mode flags; --nobrowser is not known there or in llama.cpp.
+LLAMAFILE_UNSUPPORTED_FLAGS=(--nobrowser)
+
+# Pure: splits LLAMAFILE_ARGS tokens into PROMETHEUS_LLAMAFILE_KEPT and
+# PROMETHEUS_LLAMAFILE_DROPPED (unsupported flags, also in the --flag=value form). Existing
+# drive configs that still say --nobrowser keep working.
+prometheus_split_llamafile_args() {
+  local t k u drop
+  PROMETHEUS_LLAMAFILE_KEPT=()
+  PROMETHEUS_LLAMAFILE_DROPPED=()
+  for t in "$@"; do
+    k="${t%%=*}"
+    k="$(printf '%s' "${k}" | tr '[:upper:]' '[:lower:]')"
+    drop=0
+    for u in "${LLAMAFILE_UNSUPPORTED_FLAGS[@]}"; do
+      [[ "${k}" = "${u}" ]] && drop=1
+    done
+    if [[ "${drop}" = 1 ]]; then
+      PROMETHEUS_LLAMAFILE_DROPPED+=("${t}")
+    else
+      PROMETHEUS_LLAMAFILE_KEPT+=("${t}")
+    fi
+  done
+}
+
+# First non-empty line of llamafile's stderr file (<log>.err), else of the log itself (the
+# shell launchers merge stderr into llamafile.log). Nothing when neither has one.
+prometheus_llamafile_error_line() {
+  local log=$1 f line
+  for f in "${log}.err" "${log}"; do
+    [[ -f "${f}" ]] || continue
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%$'\r'}"
+      if [[ -n "${line//[[:space:]]/}" ]]; then
+        printf '%s\n' "${line}"
+        return
+      fi
+    done <"${f}"
+  done
+}
+
+# " (llamafile: <first stderr line>)" for the tier-fallback messages, or nothing.
+prometheus_llamafile_error_suffix() {
+  local line
+  line="$(prometheus_llamafile_error_line "${LOG_DIR}/llamafile.log")"
+  [[ -n "${line}" ]] && printf ' (llamafile: %s)' "${line}"
+}
+
 # Full GPU offload for llamafile 0.10.7 (docs/support.md: NVIDIA and AMD need "-ngl 999" for
 # maximum offloading; Apple Metal offloads by default; llamafile silently falls back to the
 # CPU when no GPU backend can be set up). LLAMAFILE_GPU_OFFLOAD (config/prometheus.conf):
@@ -671,14 +729,14 @@ LLAMAFILE_GPU_OFFLOAD_ARGS=(-ngl 999)
 
 # Pure: true when one of the tokens already chooses GPU layers or the backend, in any form:
 # "-ngl 0", "-ngl=999", "--gpu-layers=0", "--n-gpu-layers", "--gpu disabled", "--gpu=auto",
-# "-c", "--cpu".
+# "--cpu".
 prometheus_llamafile_args_set_gpu() {
   local t k
   for t in "$@"; do
     k="${t%%=*}"
     k="$(printf '%s' "${k}" | tr '[:upper:]_' '[:lower:]-')"
     case "${k}" in
-      -ngl|--gpu-layers|--n-gpu-layers|--gpu|-c|--cpu) return 0 ;;
+      -ngl|--gpu-layers|--n-gpu-layers|--gpu|--cpu) return 0 ;;
     esac
   done
   return 1
@@ -745,6 +803,38 @@ prometheus_library_healthy() {
   prometheus_http_ok "$(prometheus_url "${KIWIX_PORT}" "${KIWIX_HEALTH_PATH}")" 3
 }
 
+prometheus_config_setting() {
+  local name=$1
+  if declare -p "${name}" >/dev/null 2>&1; then
+    printf '%s\n' "${!name}"
+  fi
+}
+
+# Seconds to wait for llamafile to become healthy, by tier. The high tier (9B) can take well
+# over the general HEALTH_TIMEOUT_SEC (45) on a GPU such as an RTX 4070 Ti SUPER, so it gets
+# 180 by default. LLAMAFILE_HEALTH_TIMEOUT (config/prometheus.conf) overrides every tier;
+# LLAMAFILE_HEALTH_TIMEOUT_HIGH / _MID / _LOW override one tier. A bad value is ignored (WARN).
+prometheus_llamafile_health_timeout() {
+  local tier=$1 name value
+  local upper
+  upper="$(printf '%s' "${tier}" | tr '[:lower:]' '[:upper:]')"
+  for name in "LLAMAFILE_HEALTH_TIMEOUT_${upper}" LLAMAFILE_HEALTH_TIMEOUT; do
+    value="$(prometheus_config_setting "${name}")"
+    value="${value//[[:space:]]/}"
+    [[ -z "${value}" ]] && continue
+    if [[ "${value}" =~ ^[0-9]+$ ]] && (( value > 0 )); then
+      printf '%s\n' "${value}"
+      return
+    fi
+    prometheus_log WARN "${name}=${value} is not a positive number of seconds; ignored"
+  done
+  case "${tier}" in
+    high) printf '180\n' ;;
+    mid|low) printf '45\n' ;;
+    *) printf '%s\n' "${HEALTH_TIMEOUT_SEC}" ;;
+  esac
+}
+
 # Start the model found by prometheus_resolve_tier_model.
 # Prints up | loading (process alive, not healthy yet) | failed.
 prometheus_start_llamafile_once() {
@@ -760,7 +850,16 @@ prometheus_start_llamafile_once() {
     cmd=("${LLAMAFILE}" -m "${MODEL_BIN}")
   fi
   # shellcheck disable=SC2206
-  local extra=( ${LLAMAFILE_ARGS} )
+  local raw_extra=( ${LLAMAFILE_ARGS} )
+  local extra=() dropped=() t
+  prometheus_split_llamafile_args "${raw_extra[@]}"
+  for t in "${PROMETHEUS_LLAMAFILE_DROPPED[@]:-}"; do
+    [[ -n "${t}" ]] && prometheus_log WARN "LLAMAFILE_ARGS: dropping ${t}, which llamafile 0.10.7 rejects (invalid argument)"
+  done
+  extra=( "${PROMETHEUS_LLAMAFILE_KEPT[@]:-}" )
+  if [[ "${#extra[@]}" -eq 1 && -z "${extra[0]}" ]]; then
+    extra=()
+  fi
   local gpu=() g
   while IFS= read -r g; do
     [[ -n "${g}" ]] && gpu+=("${g}")
@@ -771,7 +870,9 @@ prometheus_start_llamafile_once() {
   prometheus_log INFO "starting llamafile tier=${SELECTED_TIER} kind=${MODEL_KIND} port=${LLAMAFILE_PORT} model=${MODEL_BIN}; ${gpu_note}"
   PROMETHEUS_SPAWN_NICE=1 prometheus_spawn "${LLAMAFILE_PID_FILE}" "${log}" \
     "${cmd[@]}" "${extra[@]}" "${gpu[@]}" --host "${PROMETHEUS_BIND}" --port "${LLAMAFILE_PORT}" >/dev/null
-  if prometheus_wait_healthy "llamafile" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}" "${LLAMAFILE_PID_FILE}"; then
+  local timeout
+  timeout="$(prometheus_llamafile_health_timeout "${SELECTED_TIER}")"
+  if prometheus_wait_healthy "llamafile" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}" "${timeout}" "${LLAMAFILE_PID_FILE}"; then
     LLAMAFILE_START_RESULT="up"
     return
   fi
@@ -828,11 +929,11 @@ prometheus_start_llamafile() {
     prometheus_stop_pid "llamafile" "${LLAMAFILE_PID_FILE}" || true
     next="$(prometheus_next_tier "${tier}")"
     if [[ -n "${next}" ]]; then
-      reason="${reason}; ${tier} tier failed to load, fell back to ${next}"
+      reason="${reason}; ${tier} tier failed to load$(prometheus_llamafile_error_suffix), fell back to ${next}"
       tier="${next}"
       continue
     fi
-    prometheus_write_tier_state "none" "${reason}; low tier failed to load"
+    prometheus_write_tier_state "none" "${reason}; low tier failed to load$(prometheus_llamafile_error_suffix)"
     return 1
   done
   return 1

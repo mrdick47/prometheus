@@ -1316,6 +1316,14 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
         if line:
             (log.warn if r.status in ("skipped", "no-default") else log.info)(line)
     log.info(summarize_config_results(results) + " on the target")
+    # a config the clone skipped (no no-overwrite placement was available) makes the clone exit
+    # 1, so a caller sees that the target is missing a config; the indexes already copied stay.
+    # "no default" (the source drive has no scripts/defaults and no config of its own) only warns.
+    not_created = [r.name for r in results if r.status == "skipped"]
+    if not_created:
+        log.warn(f"config: not created on the target: {', '.join(not_created)}; clone exits 1")
+        if code == 0:
+            code = 1
     carry_models(plan.src_root, plan.dst_root, plan.models, log)   # warnings only
     chat = carry_chat_data(plan.src_root, plan.dst_root, chat_mode, log)
     if chat["failed"] and code == 0:

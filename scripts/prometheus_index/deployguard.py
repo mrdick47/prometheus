@@ -20,8 +20,8 @@
         clone.conf, host.conf, index.conf, sources.conf) from the repo default in
         <drive root>/scripts/defaults/ (copied by the deploy), and log each one. An existing
         config file is never overwritten. --plan only lists what would be created.
-        Exit 0 when every config exists afterwards, 1 when a default is missing or a file
-        was skipped.
+        Exit 0 when every config exists afterwards, 3 when a default is missing or a file
+        was skipped (1 means python could not run it, e.g. the module is missing).
 
 The two checks only read files; ensure-config creates missing config files and never
 overwrites an existing one.
@@ -301,7 +301,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(line)
         summary = summarize_config_results(results)
         print(summary if summary != "config: " else "config: nothing to do")
-        return 1 if any(r.status in ("no-default", "skipped") for r in results) else 0
+        # 3, not 1: python itself exits 1 when it cannot load the module, so the shell
+        # launchers can tell "skipped / no default" (3) from "ensure-config did not run" (1).
+        return 3 if any(r.status in ("no-default", "skipped") for r in results) else 0
     print(__doc__.strip(), file=sys.stderr)
     return 2
 

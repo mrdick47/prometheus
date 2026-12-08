@@ -1071,7 +1071,8 @@ def summary(plan: Plan, items: list[Item], code: int) -> str:
 
 
 # Double-click launchers and the plain README in the drive root (repo root == drive root).
-ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat", "README.txt")
+ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat", "Search.bat",
+              "README.txt")
 # What the target needs to run the launchers and torch on its own: the whole scripts\ tree and the
 # installed portable drive tools (tools-manifest "dir": apps/python, apps/kiwix-tools,
 # apps/tesseract, apps/7zip). apps\_offline is carried + seeded by `torch clone` / chain

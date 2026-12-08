@@ -1,9 +1,9 @@
 """Deploy guard (BAC-260): what a deploy may copy, and config changes it must refuse.
 
     python -m prometheus_index.deployguard files <repo-relative path>...
-        exit 0 when every path is inside the deploy set (scripts/ plus the five drive-root
-        files "Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat",
-        "README.txt", by exact name), else 1 and the offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
+        exit 0 when every path is inside the deploy set (scripts/ plus the six drive-root
+        files "Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat",
+        "Search.bat", "README.txt", by exact name), else 1 and the offending paths. config/ (clone.conf, index.conf, host.conf, prometheus.conf, ...)
         is never deployed: drive configs are changed on purpose, one key at a time.
         Run it on the files a deploy deletes too (renamed away or removed in the PR): the
         same rule applies, so a deploy never deletes anything outside scripts/.
@@ -24,9 +24,9 @@ from pathlib import Path, PurePosixPath
 from .fsutil import safe_streams
 
 DEPLOY_ROOTS = ("scripts/",)
-# the five drive-root files, by exact name (double-click launchers + plain README.txt)
-DEPLOY_ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Search.bat",
-                     "README.txt")
+# the six drive-root files, by exact name (double-click launchers + plain README.txt)
+DEPLOY_ROOT_FILES = ("Start Library.bat", "Stop Library.bat", "Start AI.bat", "Stop AI.bat",
+                     "Search.bat", "README.txt")
 NEVER_DEPLOY = ("config/",)
 DEFAULT_HEADROOM_GB = 10.0   # clone.load_preset's default when the key is missing
 
@@ -85,8 +85,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["files"] and len(argv) > 1:
         bad = outside_deploy_set(argv[1:])
         for b in bad:
-            print(f"REFUSED (not in the deploy set: scripts/ plus the five drive-root files "
-              f"Start Library.bat, Stop Library.bat, Start AI.bat, Search.bat, README.txt): {b}")
+            print(f"REFUSED (not in the deploy set: scripts/ plus the six drive-root files "
+              f"Start Library.bat, Stop Library.bat, Start AI.bat, Stop AI.bat, Search.bat, README.txt): {b}")
         return 1 if bad else 0
     if argv[:1] == ["clone-conf"] and len(argv) == 3:
         why = clone_conf_weakens(Path(argv[1]).read_text(encoding="utf-8"),

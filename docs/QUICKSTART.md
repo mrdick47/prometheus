@@ -19,7 +19,7 @@
 
 - Auto: `./scripts/start-auto.sh` or `scripts\start-auto.ps1`
 - Pick a tier: `./scripts/start-ai.sh mid` (or `low` / `high`)
-- Hand start: `models/mid/model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081`
+- Hand start: `models/mid/model.llamafile --server --host 0.0.0.0 --port 8081`
 - API: http://127.0.0.1:8081/v1/models
 
 **Stop**

@@ -77,7 +77,7 @@ Or start a tier by hand (`low`, `mid`, or `high`):
 Raw command, mid-tier example (after the library is already running):
 
 ```bash
-./models/mid/model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081
+./models/mid/model.llamafile --server --host 0.0.0.0 --port 8081
 ```
 
 The model API, when healthy, is <http://127.0.0.1:8081/v1/models>.

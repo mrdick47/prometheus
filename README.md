@@ -290,6 +290,7 @@ Layout of a drive: `library\` ZIMs · `index\<source>\` vector index (state.db +
 | `torch kiwix start\|stop\|status [-Drive J:\|I:\] [-Port 8080] [-Lan]` | The library web server |
 | `torch kiwix firewall add\|remove\|status` | The one LAN rule: TCP 8080, Private, LocalSubnet (see [LAN access](#lan-access)) |
 | `torch ai start\|stop\|status\|query\|serve` | RAG search API on 8082 (+ llamafile with `-Tier`) |
+| `torch models fetch\|verify` | Pinned AI model files in [`scripts/models.manifest`](scripts/models.manifest): download the missing ones (online, hash-checked), or Get-FileHash every present one (see [models/README.md](models/README.md)) |
 | `torch remove <src> [--yes]`, `torch fetch-model` | Delete one index; download the embedding model |
 
 Every index verb takes the same arguments as `scripts\index.ps1` (and `python -m prometheus_index`);
@@ -593,6 +594,11 @@ that tier. The chosen tier and the reason are written to `run\ai-tier.json` and 
 (`tier`, `tier_reason`) and in the chat page's model status. Thresholds can be changed with
 `HIGH_MIN_VRAM_GB`, `MID_MIN_VRAM_GB`, `MID_CPU_MIN_RAM_GB` and `MID_CPU_MIN_THREADS` in
 `config\prometheus.conf`. This is separate from the `start-auto` hardware tiers (BAC-147).
+The model files are pinned (file name, source repo, size, sha256) in `scripts/models.manifest`; see
+[models/README.md](models/README.md). `Stop AI.bat` (and `torch ai stop`) delete `run\ai-tier.json`.
+The chat server asks the model not to think (`chat_template_kwargs.enable_thinking=false`), removes any
+`<think>` reasoning from answers and history, answers only `localhost`/`127.0.0.1`/`[::1]` Host headers,
+and `POST /ask` needs `Content-Type: application/json`.
 
 HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`; `tier` and `tier_reason`
 come from `run\ai-tier.json`), `/sources`,

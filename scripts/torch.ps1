@@ -33,6 +33,10 @@ Copy to another drive
   clone -To I:\ [-Yes] [-NoVerify] [-NoTools] [source...]
                     plan, confirm, clone, deep-verify the target, then carry + seed the drive tools
 
+AI model files (pinned in scripts\models.manifest: Qwen3.5 GGUFs + llamafile runtime, hash-checked)
+  models fetch [-Tier low|mid|high|all] [-Drive I:\]   download the missing files (online), then verify
+  models verify [-Drive I:\]                    Get-FileHash every pinned model file that is present
+
 Drive tools (Python, Tesseract, kiwix-tools, 7-Zip: pinned, hash-checked, from <drive>\apps)
   seed [-Drive I:\]                            install them offline from apps\_offline
   tools status [-Drive I:\] [-Verify]          installed vs pinned; -Verify re-hashes the files
@@ -345,6 +349,7 @@ function Test-PortOpen([int]$Port) {
         $client.Dispose()
     }
 }
+$script:AiTierRc = 0   # 2 when start-ai refused its arguments or environment (bad -Tier, PROMETHEUS_VRAM_GB)
 function Start-AiTierModel([string]$Tier) {
     # with -Tier auto|low|mid|high, start llamafile; auto picks the highest tier that fits (GPU VRAM, RAM, CPU)
     if (-not $Tier) { return }
@@ -355,7 +360,10 @@ function Start-AiTierModel([string]$Tier) {
     $savedBind = $env:PROMETHEUS_BIND; $env:PROMETHEUS_BIND = '127.0.0.1'
     try { & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $Tier | Out-Host; $lrc = $LASTEXITCODE }
     finally { $env:PROMETHEUS_BIND = $savedBind }
-    if ($lrc -ne 0) {
+    if ($lrc -eq 2) {
+        $script:AiTierRc = 2
+        Write-Host 'the AI model was not started (see the message above); the library and /query still work'
+    } elseif ($lrc -ne 0) {
         if (Test-PortOpen ([int]$conf['LLAMAFILE_PORT'])) {
             Write-Host 'llamafile is still loading its model; the chat page says so until it is ready'
         } else {
@@ -371,10 +379,15 @@ function Invoke-Ai([string[]]$A) {
     $url = "http://127.0.0.1:$port"
     switch ($sub) {
         'start' {
+            $tierArg = Get-Opt $A '-Tier'
+            if ($tierArg -and $tierArg -notin 'auto', 'low', 'mid', 'high') {
+                Write-Host "invalid -Tier '$tierArg': use auto, low, mid or high"
+                return 2
+            }
             if (Get-PidFromFile $pidFile) {
                 Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"
-                Start-AiTierModel (Get-Opt $A '-Tier')
-                return 0
+                Start-AiTierModel $tierArg
+                return $script:AiTierRc
             }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
@@ -390,8 +403,8 @@ function Invoke-Ai([string[]]$A) {
             for ($i = 0; $i -lt 240 -and -not (Test-Http "$url/health"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http "$url/health")) { Write-Host "RAG did not start; see $logDir\rag.log and rag-console.log.err, or run it in the foreground: torch.ps1 ai serve"; return 1 }
             Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
-            Start-AiTierModel (Get-Opt $A '-Tier')
-            return 0
+            Start-AiTierModel $tierArg
+            return $script:AiTierRc
         }
         'serve' {
             # foreground, for debugging: Ctrl+C stops it
@@ -403,6 +416,7 @@ function Invoke-Ai([string[]]$A) {
         'stop' {
             Stop-FromPidFile 'RAG' $pidFile
             Stop-FromPidFile 'llamafile' (Join-Path $Root 'run\llamafile.pid')
+            Remove-Item -LiteralPath (Join-Path $Root 'run\ai-tier.json') -Force -ErrorAction SilentlyContinue
             return 0
         }
         'status' {
@@ -494,6 +508,26 @@ function ConvertTo-ToolsArgs([string[]]$A) {
         } else { $out += $A[$i] }
     }
     return ,$out
+}
+function Invoke-Models([string[]]$A) {
+    # models fetch [-Tier low|mid|high|all] [-Drive X:\] : download the pinned model files that are
+    #   missing (online; each hash-checked in Python), then verify them all with Get-FileHash
+    # models verify [-Drive X:\] : Get-FileHash every pinned model file that is present
+    $sub = if ($A.Count) { $A[0].ToLower() } else { 'verify' }
+    if ($sub -notin 'fetch', 'verify') {
+        Write-Host 'usage: torch.ps1 models fetch|verify [-Tier low|mid|high|all] [-Drive X:\]'
+        return 2
+    }
+    $drive = Get-Opt $A '-Drive'
+    $target = if ($drive) { Get-DriveRoot $drive } else { $Root }
+    if ($sub -eq 'fetch') {
+        $saved = $env:PYTHONPATH; $env:PYTHONPATH = $ScriptDir
+        try { & (Get-Py) -m prometheus_index.models fetch --root $target --tier (Get-Opt $A '-Tier' 'all') | Out-Host; $rc = $LASTEXITCODE }
+        finally { $env:PYTHONPATH = $saved }
+        if ($rc -ne 0) { return $rc }
+    }
+    & (Join-Path $ScriptDir 'verify-models.ps1') -Root $target | Out-Host
+    return $LASTEXITCODE
 }
 function Invoke-ToolsVerb([string[]]$A) {
     $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
@@ -597,6 +631,7 @@ switch ($verb) {
     'clone' { $code = Invoke-Clone $rest }
     'seed' { $code = Invoke-Seed $rest }
     'tools' { $code = Invoke-ToolsVerb $rest }
+    'models' { $code = Invoke-Models $rest }
     'chain' { $code = Invoke-Chain $rest }
     'kiwix' { $code = Invoke-Kiwix $rest }
     'ai' { $code = Invoke-Ai $rest }

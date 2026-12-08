@@ -33,6 +33,13 @@ if (-not $Tier) { $Tier = "auto" }
 
 . (Join-Path $PSScriptRoot "lib\prometheus.ps1")
 Initialize-Prometheus
+try {
+    [void](Get-PrometheusVramOverride)   # a bad PROMETHEUS_VRAM_GB stops here, before anything starts
+}
+catch {
+    Write-Host "start-ai: $($_.Exception.Message)"
+    exit 2
+}
 if (-not $Force) {
     $ai = Test-PrometheusAiPermitted
     if (-not $ai.Ok) {
@@ -40,5 +47,12 @@ if (-not $Force) {
         exit 0
     }
 }
-$code = Start-PrometheusAi -Tier $Tier
+try {
+    $code = Start-PrometheusAi -Tier $Tier
+}
+catch {
+    # a bad override (e.g. PROMETHEUS_VRAM_GB=abc): say so plainly and exit 2 instead of a stack trace
+    Write-Host "start-ai: $($_.Exception.Message)"
+    exit 2
+}
 exit $code

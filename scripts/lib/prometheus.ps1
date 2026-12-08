@@ -218,7 +218,8 @@ function Test-PrometheusHttpOk {
 }
 
 function Wait-PrometheusHealthy {
-    param([string]$Name, [string]$Port, [string]$Path, [int]$TimeoutSec)
+    # With -PidFile, gives up as soon as that process has exited instead of waiting out the timeout.
+    param([string]$Name, [string]$Port, [string]$Path, [int]$TimeoutSec, [string]$PidFile = "")
     $url = Get-PrometheusUrl -Port $Port -Path $Path
     $start = Get-Date
     $poll = [double]$script:HEALTH_POLL_SEC
@@ -227,6 +228,13 @@ function Wait-PrometheusHealthy {
         if (Test-PrometheusHttpOk -Url $url -TimeoutSec 3) {
             Write-PrometheusLog -Level INFO -Message "$Name is healthy at $url"
             return $true
+        }
+        if ($PidFile) {
+            $procId = Get-PrometheusPid -File $PidFile
+            if ($procId -and -not (Test-PrometheusPidRunning -ProcessId $procId)) {
+                Write-PrometheusLog -Level ERROR -Message "$Name (PID $procId) exited before it became healthy at $url"
+                return $false
+            }
         }
         if (((Get-Date) - $start).TotalSeconds -ge $TimeoutSec) {
             Write-PrometheusLog -Level ERROR -Message "$Name did not become healthy at $url within ${TimeoutSec}s"
@@ -299,7 +307,7 @@ function Start-PrometheusLibrary {
     Write-PrometheusLog -Level INFO -Message "starting kiwix-serve on port $($script:KIWIX_PORT) with $($zims.Count) ZIM file(s)"
     $args = @("--port", $script:KIWIX_PORT, "--address", $script:PROMETHEUS_BIND) + @($zims.FullName)
     Start-PrometheusProcess -PidFile $script:KIWIX_PID_FILE -LogFile $log -FilePath $script:KIWIX_SERVE -Arguments $args | Out-Null
-    if (-not (Wait-PrometheusHealthy -Name "kiwix-serve" -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC))) {
+    if (-not (Wait-PrometheusHealthy -Name "kiwix-serve" -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:KIWIX_PID_FILE)) {
         Write-PrometheusLog -Level ERROR -Message "kiwix-serve failed to start; see $log"
         return $false
     }
@@ -352,12 +360,21 @@ function ConvertFrom-NvidiaSmiMemory {
     return [Math]::Round($best, 1)
 }
 
+function Get-PrometheusProperty {
+    # Property value or $null; safe under Set-StrictMode when the property does not exist.
+    param($Object, [string]$Name)
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
 function Get-PrometheusNvidiaVramGb {
     # Largest NVIDIA GPU memory in GiB (0 = no NVIDIA GPU found). Sources, in order:
     # PROMETHEUS_VRAM_GB (override, tests), nvidia-smi, then on Windows the display-adapter
     # registry value HardwareInformation.qwMemorySize (Win32_VideoController.AdapterRAM is a
     # 32-bit value and caps at 4 GiB, so it is not used).
-    if ($env:PROMETHEUS_VRAM_GB) { return [double]$env:PROMETHEUS_VRAM_GB }
+    $override = Get-PrometheusVramOverride
+    if ($null -ne $override) { return $override }
     $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     if ($smi) {
         try {
@@ -365,25 +382,28 @@ function Get-PrometheusNvidiaVramGb {
             $gb = ConvertFrom-NvidiaSmiMemory (($out | Out-String))
             if ($gb -gt 0) { return $gb }
         }
-        catch { }
+        catch {
+            Write-PrometheusLog -Level INFO -Message "nvidia-smi failed ($($_.Exception.Message)); trying the registry"
+        }
     }
     if ($env:OS -eq "Windows_NT") {
         $best = 0.0
-        try {
-            $class = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
-            foreach ($key in @(Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue)) {
-                $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction SilentlyContinue
-                if (-not $props) { continue }
-                $desc = [string]$props.DriverDesc
+        $class = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        foreach ($key in @(Get-ChildItem -LiteralPath $class -ErrorAction SilentlyContinue)) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $key.PSPath -ErrorAction Stop
+                # a key without the property is normal (StrictMode would throw on $props.Name)
+                $desc = [string](Get-PrometheusProperty -Object $props -Name "DriverDesc")
                 if ($desc -notmatch 'NVIDIA') { continue }
-                $mem = $props.'HardwareInformation.qwMemorySize'
+                $mem = Get-PrometheusProperty -Object $props -Name "HardwareInformation.qwMemorySize"
+                if ($mem -is [byte[]] -and $mem.Length -ge 8) { $mem = [BitConverter]::ToInt64($mem, 0) }
                 if ($mem) {
                     $gib = [double]$mem / 1GB
                     if ($gib -gt $best) { $best = $gib }
                 }
             }
+            catch { continue }   # one unreadable adapter key must not hide the others
         }
-        catch { }
         return [Math]::Round($best, 1)
     }
     return 0
@@ -434,8 +454,21 @@ function Resolve-PrometheusRequestedTier {
         "high" { return "high" }
         "mid" { return "mid" }
         "low" { return "low" }
-        default { return "auto" }
+        "auto" { return "auto" }
+        "" { return "auto" }
+        default { throw "invalid tier '$Tier': use auto, low, mid or high" }
     }
+}
+
+function Get-PrometheusVramOverride {
+    # PROMETHEUS_VRAM_GB (GiB, 0 or more) or $null when unset. A bad value is an error, not 0.
+    if (-not $env:PROMETHEUS_VRAM_GB) { return $null }
+    $v = 0.0
+    $style = [Globalization.NumberStyles]::Float
+    if (-not [double]::TryParse($env:PROMETHEUS_VRAM_GB, $style, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -or $v -lt 0) {
+        throw "PROMETHEUS_VRAM_GB must be a number of GiB (0 or more), got '$($env:PROMETHEUS_VRAM_GB)'"
+    }
+    return $v
 }
 
 function Write-PrometheusTierState {
@@ -449,6 +482,11 @@ function Write-PrometheusTierState {
     catch {
         Write-PrometheusLog -Level WARN -Message "could not write ${file}: $($_.Exception.Message)"
     }
+}
+
+function Remove-PrometheusTierState {
+    # The tier file describes a running model; once the model is stopped it would be stale.
+    Remove-Item -LiteralPath (Join-Path $script:RUN_DIR "ai-tier.json") -Force -ErrorAction SilentlyContinue
 }
 
 function Select-PrometheusTier {
@@ -466,19 +504,22 @@ function Select-PrometheusTier {
     return "none"
 }
 
+# First model file in models\<tier>, by name: *.llamafile first, then *.gguf.
 function Find-PrometheusModel {
     param([string]$Tier)
     $dir = Join-Path $script:MODELS_DIR $Tier
     $script:MODEL_BIN = $null
     $script:MODEL_KIND = $null
     if (-not (Test-Path -LiteralPath $dir)) { return $false }
-    $llama = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -like "*.llamafile" -or $_.Name -like "*.llamafile.exe" })
+    # a multimodal projector (*mmproj*, any case) is a companion file, never the model
+    $files = @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -notmatch 'mmproj' } | Sort-Object Name)
+    $llama = @($files | Where-Object { $_.Name -like "*.llamafile" -or $_.Name -like "*.llamafile.exe" })
     if ($llama.Count -gt 0) {
         $script:MODEL_BIN = $llama[0].FullName
         $script:MODEL_KIND = "llamafile"
         return $true
     }
-    $gguf = @(Get-ChildItem -LiteralPath $dir -File -Filter *.gguf)
+    $gguf = @($files | Where-Object { $_.Name -like "*.gguf" })
     if ($gguf.Count -gt 0) {
         $script:MODEL_BIN = $gguf[0].FullName
         $script:MODEL_KIND = "gguf"
@@ -508,11 +549,11 @@ function Start-PrometheusLlamafileOnce {
     if ($script:LLAMAFILE_ARGS) {
         $argTokens = $script:LLAMAFILE_ARGS.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
     }
-    $args = $extra + $argTokens + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
+    $launchArgs = $extra + $argTokens + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
     $log = Join-Path $script:LOG_DIR "llamafile.log"
     Write-PrometheusLog -Level INFO -Message "starting llamafile tier=$($script:SELECTED_TIER) kind=$($script:MODEL_KIND) port=$($script:LLAMAFILE_PORT) model=$($script:MODEL_BIN)"
-    Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $args | Out-Null
-    if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC)) {
+    Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $launchArgs | Out-Null
+    if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:LLAMAFILE_PID_FILE) {
         return "up"
     }
     $procId = Get-PrometheusPid -File $script:LLAMAFILE_PID_FILE
@@ -607,7 +648,7 @@ function Start-PrometheusRag {
     Write-PrometheusLog -Level INFO -Message "starting RAG server on port $($script:RAG_PORT)"
     $args = @("--port", $script:RAG_PORT, "--host", $script:PROMETHEUS_BIND)
     Start-PrometheusProcess -PidFile $script:RAG_PID_FILE -LogFile $log -FilePath $rag -Arguments $args | Out-Null
-    if (-not (Wait-PrometheusHealthy -Name "RAG" -Port $script:RAG_PORT -Path $script:RAG_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC))) {
+    if (-not (Wait-PrometheusHealthy -Name "RAG" -Port $script:RAG_PORT -Path $script:RAG_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:RAG_PID_FILE)) {
         Write-PrometheusLog -Level ERROR -Message "RAG server failed to start; see $log. The library and llamafile are unaffected."
         return $false
     }
@@ -674,6 +715,7 @@ function Stop-PrometheusAll {
     $ok = $true
     if (-not (Stop-PrometheusPid -Name "RAG" -PidFile $script:RAG_PID_FILE)) { $ok = $false }
     if (-not (Stop-PrometheusPid -Name "llamafile" -PidFile $script:LLAMAFILE_PID_FILE)) { $ok = $false }
+    Remove-PrometheusTierState
     if (-not (Stop-PrometheusPid -Name "kiwix-serve" -PidFile $script:KIWIX_PID_FILE)) { $ok = $false }
     if (Test-PrometheusLibraryHealthy) {
         Write-PrometheusLog -Level ERROR -Message "kiwix-serve still answers HTTP after stop (not started by these scripts, or PID file missing?)"

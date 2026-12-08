@@ -274,7 +274,7 @@ def test_powershell_restore_race_keeps_existing_and_does_not_fail(tmp_path):
            "  $t = $Destination -replace '\\.new-[0-9a-f]{32}$', ''; "
            "  [IO.File]::WriteAllText($t, 'user') }; "
            "Restore-PrometheusMissingConfigs; 'RESTORE_DONE'; "
-           "$script:PROMETHEUS_PENDING_LOG")
+           "$script:PROMETHEUS_PENDING_LOG | ForEach-Object { \"$($_.Level): $($_.Message)\" }")
     r = pwsh(cmd)
     out = r.stdout + r.stderr
     assert "RESTORE_DONE" in out, out
@@ -309,7 +309,7 @@ GPU_CASES = [
     ("always", True, ["--gpu=auto"], False),
     ("auto", True, ["-NGL", "0"], False),
     ("auto", True, ["--cpu"], False),
-    ("auto", True, ["-c"], False),
+    ("auto", True, ["-c"], True),    # -c is llama.cpp's context size, not CPU
     ("bogus", True, ["--server"], False),
 ]
 

@@ -1,5 +1,6 @@
 """Three AI chat tiers (low, mid, high): hardware-based auto pick and stepwise fallback."""
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -180,8 +181,11 @@ def test_auto_high_falls_back_one_tier_at_a_time_to_low(tmp_path, shell):
         assert "rc=0" in out, out
         state = _state(root)
         assert state["tier"] == "low"
-        assert "high tier failed to load, fell back to mid" in state["tier_reason"]
-        assert "mid tier failed to load, fell back to low" in state["tier_reason"]
+        # the message now carries the first line of llamafile's stderr in parentheses
+        assert re.search(r"high tier failed to load( \(llamafile: [^)]*\))?, fell back to mid",
+                         state["tier_reason"])
+        assert re.search(r"mid tier failed to load( \(llamafile: [^)]*\))?, fell back to low",
+                         state["tier_reason"])
     finally:
         _stop(root, shell)
 

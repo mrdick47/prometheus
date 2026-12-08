@@ -25,4 +25,8 @@ config files are never overwritten.
 On a computer with a GPU, the AI model is started with full GPU offload (-ngl 999).
 Computers without a GPU are not given that option. LLAMAFILE_GPU_OFFLOAD in
 config\prometheus.conf sets this (auto, always, never).
+The AI model is started with --server. If an older config still lists --nobrowser,
+the start scripts drop it and log a warning, because llamafile 0.10.7 rejects it.
+The start scripts wait up to 180 seconds for the high-tier AI model to load (45 seconds
+for mid and low). LLAMAFILE_HEALTH_TIMEOUT in config\prometheus.conf changes this.
 The full manual is README.md.

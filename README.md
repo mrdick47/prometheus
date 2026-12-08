@@ -51,7 +51,7 @@ drive, with a short plain-text `README.txt`:
 | --- | --- | --- |
 | `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
 | `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
-| `Start AI.bat` | Start the AI chat (chat server, plus the low-tier llamafile model when double-clicked) and open the library chat page -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start -Tier low` |
+| `Start AI.bat` | Start the AI chat (chat server, plus the llamafile model of the automatically chosen tier when double-clicked) and open the library chat page -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start -Tier auto` |
 | `Stop AI.bat` | Stop the AI chat server and the llamafile model (the library keeps running) | `scripts\torch.ps1 ai stop` |
 | `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
 | `README.txt` | This short guide, in plain text | |
@@ -351,7 +351,9 @@ Start AI needs to load it: the whole embedding-model directory (`embed.json`, `m
 `tokenizer.json`, needed by RAG search, which `Start AI.bat` starts), an `mmproj` next to a
 `.gguf`, and, for a `.gguf` with no `.llamafile`, the llamafile runtime in `apps\`. `models=none`
 copies no models. A comma-separated list of file names or paths under `models\` (for example
-`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. The model counts
+`models=low\tiny.llamafile, embed\bge-small-en-v1.5`) overrides the default. A tier folder
+name in that list (`models=low,mid,high`) means every model in `models\<tier>\`, and `models=all`
+copies every model on the source (the embedding models and all tier models). The model counts
 toward the clone budget after the planned indexes; if it does not fit, the clone logs a warning
 and skips it, and the clone's exit code does not change. Every model file is checked by SHA-256,
 and a target that already has an identical copy is skipped. `--plan` shows the model and writes
@@ -577,11 +579,23 @@ opens it). It is a dark-by-default Material 3 style chat page (light theme via t
 see the answer with clickable Kiwix source links, and ask follow-ups (the last few turns are sent
 along). While the llamafile model is loading the page says "AI model is still starting…", and when no
 model is running it says "No AI model found"; in both cases it shows library search results instead.
-`Start AI.bat` with no arguments runs `ai start -Tier low`; with arguments they are passed through
+`Start AI.bat` with no arguments runs `ai start -Tier auto`; with arguments they are passed through
 (`Start AI.bat -Tier mid`). `torch ai start -Tier` also starts the model when the chat server is
 already running.
 
-HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`), `/sources`,
+**AI tiers (low, mid, high):** `-Tier auto` picks the highest tier that fits this computer:
+`high` for an NVIDIA GPU with at least 12 GiB VRAM (POSEIDON's 16 GiB), `mid` for a 6-8 GiB NVIDIA
+GPU or a strong CPU (at least 12 logical processors) with at least 32 GiB RAM, otherwise `low`
+(CPU-only laptops). If the chosen tier's folder `models\<tier>\` has no model, or its model exits
+before it becomes healthy, the launcher tries the next lower tier, one at a time (high, then mid,
+then low). A model that is still loading is left alone. An explicit `-Tier low|mid|high` starts from
+that tier. The chosen tier and the reason are written to `run\ai-tier.json` and shown by `/health`
+(`tier`, `tier_reason`) and in the chat page's model status. Thresholds can be changed with
+`HIGH_MIN_VRAM_GB`, `MID_MIN_VRAM_GB`, `MID_CPU_MIN_RAM_GB` and `MID_CPU_MIN_THREADS` in
+`config\prometheus.conf`. This is separate from the `start-auto` hardware tiers (BAC-147).
+
+HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`; `tier` and `tier_reason`
+come from `run\ai-tier.json`), `/sources`,
 `/query?q=TEXT&k=5&source=a,b` (top chunks with score,
 source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` or `POST /ask` with JSON
 `{"q": TEXT, "history": [...]}` (retrieves, then asks the local LLM on

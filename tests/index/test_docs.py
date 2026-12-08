@@ -208,7 +208,7 @@ def test_root_launchers_pause_behavior():
     assert "echo AI chat: http://127.0.0.1:%APORT%/" in root["Start AI.bat"]
     # double-click (no arguments) asks for the low-tier model; arguments pass through unchanged
     assert ('if "%~1"=="" (\n'
-            '    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai start -Tier low\n'
+            '    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai start -Tier auto\n'
             ') else (\n'
             '    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai start %*\n'
             ')\n') in root["Start AI.bat"]

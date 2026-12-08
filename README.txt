@@ -1,20 +1,16 @@
-Prometheus: offline library and AI chat on a portable drive
+PROMETHEUS drive - quick guide (Windows)
+=======================================
 
-Double-click one of the launchers in this folder:
+Double-click these files in this folder:
 
-  Start Library.bat   Start the offline library (kiwix-serve).
+  Start Library.bat   Start the library (Kiwix). Then open http://127.0.0.1:8080/ in a browser.
   Stop Library.bat    Stop the library.
-  Start AI.bat        Start the AI chat (llamafile and the chat server).
-                      Start the library first.
-  Stop AI.bat         Stop the AI chat.
-  Search.bat          Open the library's search page in your browser.
+  Start AI.bat        Start the AI chat and open the library chat page
+                      http://127.0.0.1:8082/ in the browser.
+  Stop AI.bat         Stop the AI chat and the AI model (the library keeps running).
+  Search.bat          Search the library from a window. Type what you want and press Enter.
 
-If a window says a script is blocked, right-click the .bat file, choose
-Properties, tick Unblock, and click OK.
-
-The chat page is http://127.0.0.1:8082/ once the AI is running.
-The library is http://127.0.0.1:8080/ once the library is running.
-
+If a window shows an error and an exit code, it waits for a key so you can read it.
 A window that closes by itself finished without errors.
 
 More tools (indexes, copying between drives, updates, schedules) are in the scripts folder.

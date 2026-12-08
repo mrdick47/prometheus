@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("low", "mid", "high")]
+    [ValidateSet("low", "mid", "high", "auto")]
     [string]$Tier,
     [switch]$Force,
     [switch]$Help
@@ -11,9 +11,9 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
-if ($Help -or -not $Tier) {
+if ($Help) {
     @"
-Usage: start-ai.ps1 [-Tier] <low|mid|high>
+Usage: start-ai.ps1 [-Tier] <low|mid|high|auto>   (default auto: highest tier that fits)
 
 Start llamafile for the chosen tier, and a RAG helper if RAG_SERVER is
 set in config/prometheus.conf. The library must already be healthy;
@@ -27,8 +27,9 @@ library is left running.
 If script execution is blocked:
   powershell -ExecutionPolicy Bypass -File .\scripts\start-ai.ps1 -Tier mid
 "@
-    if ($Help) { exit 0 } else { exit 2 }
+    exit 0
 }
+if (-not $Tier) { $Tier = "auto" }
 
 . (Join-Path $PSScriptRoot "lib\prometheus.ps1")
 Initialize-Prometheus

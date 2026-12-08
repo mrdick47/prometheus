@@ -30,7 +30,7 @@ for arg in "$@"; do
   case "${arg}" in
     -h|--help) usage; exit 0 ;;
     --force) FORCE_AI=1 ;;
-    low|mid|high)
+    low|mid|high|auto)
       if [[ -n "${tier}" ]]; then
         echo "tier already set to ${tier}" >&2
         exit 2
@@ -49,10 +49,9 @@ for arg in "$@"; do
 done
 
 if [[ -z "${tier}" ]]; then
-  usage >&2
-  exit 2
+  tier="auto"
 fi
-if [[ "${tier}" != low && "${tier}" != mid && "${tier}" != high ]]; then
+if [[ "${tier}" != low && "${tier}" != mid && "${tier}" != high && "${tier}" != auto ]]; then
   echo "tier must be low, mid, or high (got: ${tier})" >&2
   exit 2
 fi

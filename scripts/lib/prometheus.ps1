@@ -62,7 +62,7 @@ function Restore-PrometheusMissingConfigs {
         if (Test-Path -LiteralPath $target) { continue }
         $source = Join-Path $defaults $name
         if (-not (Test-Path -LiteralPath $source)) {
-            $script:PROMETHEUS_PENDING_LOG += "config\$name is missing and there is no default in $defaults"
+            $script:PROMETHEUS_PENDING_LOG += @{ Level = "WARN"; Message = "config\$name is missing and there is no default in $defaults" }
             continue
         }
         if (-not (Test-Path -LiteralPath $configDir)) {
@@ -75,14 +75,14 @@ function Restore-PrometheusMissingConfigs {
         try {
             Copy-Item -LiteralPath $source -Destination $tmp -ErrorAction Stop
             [System.IO.File]::Move($tmp, $target)
-            $script:PROMETHEUS_PENDING_LOG += "config\$name was missing: created it from the repo default (scripts\defaults\$name)"
+            $script:PROMETHEUS_PENDING_LOG += @{ Level = "INFO"; Message = "config\$name was missing: created it from the repo default (scripts\defaults\$name)" }
         }
         catch {
             if (Test-Path -LiteralPath $target) {
-                $script:PROMETHEUS_PENDING_LOG += "config\$name appeared meanwhile: kept the existing file"
+                $script:PROMETHEUS_PENDING_LOG += @{ Level = "INFO"; Message = "config\$name appeared meanwhile: kept the existing file" }
             }
             else {
-                $script:PROMETHEUS_PENDING_LOG += "config\$name is missing and could not be created: $($_.Exception.Message)"
+                $script:PROMETHEUS_PENDING_LOG += @{ Level = "WARN"; Message = "config\$name is missing and could not be created: $($_.Exception.Message)" }
             }
         }
         finally {
@@ -93,7 +93,7 @@ function Restore-PrometheusMissingConfigs {
 
 function Write-PrometheusPendingLog {
     foreach ($m in @($script:PROMETHEUS_PENDING_LOG)) {
-        Write-PrometheusLog -Level INFO -Message $m
+        Write-PrometheusLog -Level $m.Level -Message $m.Message
     }
     $script:PROMETHEUS_PENDING_LOG = @()
 }
@@ -127,7 +127,7 @@ function Set-PrometheusDefaults {
     if (-not (Get-Variable -Name KIWIX_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue)) { $script:KIWIX_HEALTH_PATH = "/" }
     if (-not (Get-Variable -Name LLAMAFILE_PORT -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_PORT = "8081" }
     if (-not (Get-Variable -Name LLAMAFILE_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_HEALTH_PATH = "/v1/models" }
-    if (-not (Get-Variable -Name LLAMAFILE_ARGS -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_ARGS = "--server --nobrowser" }
+    if (-not (Get-Variable -Name LLAMAFILE_ARGS -Scope Script -ErrorAction SilentlyContinue)) { $script:LLAMAFILE_ARGS = "--server" }
     if (-not (Get-Variable -Name RAG_PORT -Scope Script -ErrorAction SilentlyContinue) -or -not $script:RAG_PORT) { $script:RAG_PORT = "8082" }
     if (-not (Get-Variable -Name RAG_HEALTH_PATH -Scope Script -ErrorAction SilentlyContinue) -or -not $script:RAG_HEALTH_PATH) { $script:RAG_HEALTH_PATH = "/" }
     if (-not (Get-Variable -Name RAG_SERVER -Scope Script -ErrorAction SilentlyContinue)) { $script:RAG_SERVER = "" }
@@ -593,6 +593,35 @@ function Test-PrometheusLibraryHealthy {
     return (Test-PrometheusHttpOk -Url (Get-PrometheusUrl -Port $script:KIWIX_PORT -Path $script:KIWIX_HEALTH_PATH) -TimeoutSec 3)
 }
 
+# Seconds to wait for llamafile to become healthy, by tier. The high tier (9B) can take well
+# over the general HEALTH_TIMEOUT_SEC (45) on a GPU such as an RTX 4070 Ti SUPER, so it gets
+# 180 by default. LLAMAFILE_HEALTH_TIMEOUT (config\prometheus.conf) overrides every tier;
+# LLAMAFILE_HEALTH_TIMEOUT_HIGH / _MID / _LOW override one tier. A bad value is ignored (WARN).
+function Get-PrometheusLlamafileHealthTimeout {
+    param([string]$Tier)
+    $defaults = @{ high = 180; mid = 45; low = 45 }
+    $all = Get-PrometheusConfigSetting "LLAMAFILE_HEALTH_TIMEOUT"
+    $perTier = Get-PrometheusConfigSetting "LLAMAFILE_HEALTH_TIMEOUT_$($Tier.ToUpper())"
+    foreach ($c in @(@{ Name = "LLAMAFILE_HEALTH_TIMEOUT_$($Tier.ToUpper())"; Value = $perTier },
+                     @{ Name = "LLAMAFILE_HEALTH_TIMEOUT"; Value = $all })) {
+        $v = $c.Value
+        if ([string]::IsNullOrWhiteSpace($v)) { continue }
+        $n = 0
+        if ([int]::TryParse($v.Trim(), [ref]$n) -and $n -gt 0) { return $n }
+        Write-PrometheusLog -Level WARN -Message "$($c.Name)=$v is not a positive number of seconds; ignored"
+    }
+    if ($defaults.ContainsKey($Tier)) { return $defaults[$Tier] }
+    return [int]$script:HEALTH_TIMEOUT_SEC
+}
+
+function Get-PrometheusConfigSetting {
+    # Script-scope config value (from prometheus.conf or the environment), or "" when unset.
+    param([string]$Name)
+    $v = Get-Variable -Name $Name -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $v) { return "" }
+    return [string]$v
+}
+
 function Start-PrometheusLlamafileOnce {
     # Start the model in $script:MODEL_BIN (set by Find-PrometheusModel). Returns "up", "loading" (process
     # alive and port open but /v1/models not ready within HEALTH_TIMEOUT_SEC) or "failed".
@@ -610,13 +639,19 @@ function Start-PrometheusLlamafileOnce {
     if ($script:LLAMAFILE_ARGS) {
         $argTokens = $script:LLAMAFILE_ARGS.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
     }
+    $filtered = Select-PrometheusLlamafileArgs -Tokens $argTokens
+    foreach ($d in $filtered.Dropped) {
+        Write-PrometheusLog -Level WARN -Message "LLAMAFILE_ARGS: dropping $d, which llamafile 0.10.7 rejects (invalid argument)"
+    }
+    $argTokens = @($filtered.Kept)
     $gpuArgs = @(Get-PrometheusGpuOffloadArgs -ArgTokens $argTokens)
     $launchArgs = $extra + $argTokens + $gpuArgs + @("--host", $script:PROMETHEUS_BIND, "--port", $script:LLAMAFILE_PORT)
     $log = Join-Path $script:LOG_DIR "llamafile.log"
     $gpuNote = if ($gpuArgs.Count -gt 0) { "GPU offload $($gpuArgs -join ' ')" } else { "no -ngl (CPU, or set in LLAMAFILE_ARGS)" }
     Write-PrometheusLog -Level INFO -Message "starting llamafile tier=$($script:SELECTED_TIER) kind=$($script:MODEL_KIND) port=$($script:LLAMAFILE_PORT) model=$($script:MODEL_BIN); $gpuNote"
     Start-PrometheusProcess -PidFile $script:LLAMAFILE_PID_FILE -LogFile $log -FilePath $filePath -Arguments $launchArgs | Out-Null
-    if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec ([int]$script:HEALTH_TIMEOUT_SEC) -PidFile $script:LLAMAFILE_PID_FILE) {
+    $timeout = Get-PrometheusLlamafileHealthTimeout -Tier ([string]$script:SELECTED_TIER)
+    if (Wait-PrometheusHealthy -Name "llamafile" -Port $script:LLAMAFILE_PORT -Path $script:LLAMAFILE_HEALTH_PATH -TimeoutSec $timeout -PidFile $script:LLAMAFILE_PID_FILE) {
         return "up"
     }
     $procId = Get-PrometheusPid -File $script:LLAMAFILE_PID_FILE
@@ -628,6 +663,40 @@ function Start-PrometheusLlamafileOnce {
     return "failed"
 }
 
+# Flags that older llamafile versions accepted and the pinned llamafile 0.10.7 rejects with
+# "error: invalid argument: <flag>". Checked against the 0.10.7 source (llamafile/args.cpp):
+# --server, --chat and --cli are its mode flags; --nobrowser is not known there or in llama.cpp.
+$script:LLAMAFILE_UNSUPPORTED_FLAGS = @("--nobrowser")
+
+function Select-PrometheusLlamafileArgs {
+    # Pure: splits LLAMAFILE_ARGS tokens into Kept and Dropped (unsupported flags, also in the
+    # --flag=value form). Existing drive configs that still say --nobrowser keep working.
+    param([string[]]$Tokens = @())
+    $kept = @()
+    $dropped = @()
+    foreach ($t in $Tokens) {
+        $k = ($t -split '=', 2)[0].ToLower()
+        if ($script:LLAMAFILE_UNSUPPORTED_FLAGS -contains $k) { $dropped += $t } else { $kept += $t }
+    }
+    return @{ Kept = $kept; Dropped = $dropped }
+}
+
+function Get-PrometheusLlamafileErrorLine {
+    # First non-empty line of llamafile's stderr file (<log>.err; Windows Start-Process), else of
+    # the log itself (the shell launchers merge stderr into llamafile.log). "" when neither has one.
+    param([string]$LogFile)
+    foreach ($f in @("$LogFile.err", $LogFile)) {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        try {
+            foreach ($line in @(Get-Content -LiteralPath $f -ErrorAction Stop)) {
+                if ($line -and $line.Trim()) { return $line.Trim() }
+            }
+        }
+        catch { continue }
+    }
+    return ""
+}
+
 # Full GPU offload for llamafile 0.10.7. Its docs (docs/support.md) say NVIDIA and AMD owners
 # need "-ngl 999" to enable maximum offloading (Apple Metal offloads by default), and that
 # llamafile silently falls back to the CPU when no GPU backend can be set up.
@@ -637,11 +706,11 @@ $script:LLAMAFILE_GPU_OFFLOAD_ARGS = @("-ngl", "999")
 function Test-PrometheusLlamafileArgsSetGpu {
     # Pure: true when one of the tokens already chooses GPU layers or the backend, in any form:
     # "-ngl 0", "-ngl=999", "--gpu-layers=0", "--n-gpu-layers", "--gpu disabled", "--gpu=auto",
-    # "-c", "--cpu".
+    # "--cpu".
     param([string[]]$Tokens)
     foreach ($t in $Tokens) {
         $k = ($t -split '=', 2)[0].ToLower().Replace('_', '-')
-        if ($k -in @("-ngl", "--gpu-layers", "--n-gpu-layers", "--gpu", "-c", "--cpu")) { return $true }
+        if ($k -in @("-ngl", "--gpu-layers", "--n-gpu-layers", "--gpu", "--cpu")) { return $true }
     }
     return $false
 }
@@ -679,6 +748,13 @@ function Get-PrometheusGpuOffloadArgs {
         $mode = "auto"
     }
     return @(Get-PrometheusGpuOffloadDecision -Mode $mode -GpuTier (Test-PrometheusGpuTierDetected) -ArgTokens $ArgTokens)
+}
+
+function Get-PrometheusLlamafileErrorSuffix {
+    # " (llamafile: <first stderr line>)" for the tier-fallback messages, or "".
+    $line = Get-PrometheusLlamafileErrorLine -LogFile (Join-Path $script:LOG_DIR "llamafile.log")
+    if ($line) { return " (llamafile: $line)" }
+    return ""
 }
 
 function Get-PrometheusNextTier {
@@ -736,11 +812,11 @@ function Start-PrometheusLlamafile {
         [void](Stop-PrometheusPid -Name "llamafile" -PidFile $script:LLAMAFILE_PID_FILE)
         $next = Get-PrometheusNextTier $tier
         if ($next) {
-            $reason = "$reason; $tier tier failed to load, fell back to $next"
+            $reason = "$reason; $tier tier failed to load$(Get-PrometheusLlamafileErrorSuffix), fell back to $next"
             $tier = $next
             continue
         }
-        Write-PrometheusTierState -Tier "none" -Reason "$reason; low tier failed to load"
+        Write-PrometheusTierState -Tier "none" -Reason "$reason; low tier failed to load$(Get-PrometheusLlamafileErrorSuffix)"
         return $false
     }
     return $false

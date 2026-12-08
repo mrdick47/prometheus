@@ -61,7 +61,7 @@ from . import ops
 from .chatstore import (DEFAULT_MEMORY_MAX_CHARS, ChatStore, StoreError, clean_fact_text,
                         data_dir, memory_prompt, valid_chat_id)
 from .config import discover_sources, drives_from, find_root, load_settings
-from .fsutil import safe_streams
+from .fsutil import atomic_write_json, safe_streams
 from .embed import load_embedder
 from .lockfile import pid_alive
 from .thinking import align_with_stripper, split_thinking
@@ -206,6 +206,16 @@ def read_pid(path: Path | None) -> int | None:
         return None
 
 
+
+STILL_LOADING_SUFFIX = "model still loading"
+READY_SUFFIX = "model ready (finished loading after the start script's health wait)"
+
+
+def refresh_loading_reason(reason: str) -> str:
+    """tier_reason with the start script's "model still loading" replaced by a ready note."""
+    return reason.replace(STILL_LOADING_SUFFIX, READY_SUFFIX)
+
+
 class Rag:
     def __init__(self, sources, emb, kiwix_base: str | None = None, llm_url: str | None = None,
                  llm_timeout: float = 120.0, llamafile_pid_files: list[Path] | None = None,
@@ -249,8 +259,31 @@ class Rag:
         state = self.llm_state()
         info = {"ok": True, "sources": len(self.sources), "model": getattr(self.emb, "name", None),
                 "llm": state == LLM_UP, "llm_state": state, "chat_store": self.store is not None}
-        info.update(self.tier_state())
+        tier = self.tier_state()
+        if state == LLM_UP and isinstance(tier.get("tier_reason"), str) \
+                and STILL_LOADING_SUFFIX in tier["tier_reason"]:
+            tier["tier_reason"] = refresh_loading_reason(tier["tier_reason"])
+            self._refresh_tier_state_file()
+        info.update(tier)
         return info
+
+    def _refresh_tier_state_file(self) -> None:
+        """Rewrite run/ai-tier.json when the model that was "still loading" is ready now."""
+        for f in self.tier_state_files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            reason = data.get("tier_reason")
+            if isinstance(reason, str) and STILL_LOADING_SUFFIX in reason:
+                data["tier_reason"] = refresh_loading_reason(reason)
+                try:
+                    atomic_write_json(f, data)
+                except OSError:
+                    pass
+            return
 
     def list_sources(self) -> list[dict]:
         from .store import IndexStore

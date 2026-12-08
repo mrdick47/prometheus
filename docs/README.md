@@ -68,13 +68,13 @@ Open <http://127.0.0.1:8080/> when it is up. Leave this process running.
 Windows:
 
 ```text
-models\mid\model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081
+models\mid\model.llamafile --server --host 0.0.0.0 --port 8081
 ```
 
 macOS and Linux (you may need `chmod +x` on the llamafile the first time):
 
 ```bash
-./models/mid/model.llamafile --server --nobrowser --host 0.0.0.0 --port 8081
+./models/mid/model.llamafile --server --host 0.0.0.0 --port 8081
 ```
 
 To use a different tier, replace `mid` with `low` or `high`. If you
@@ -82,7 +82,7 @@ have a `.gguf` file instead of a `.llamafile`, run the runtime from
 `apps/`:
 
 ```bash
-./apps/llamafile -m models/mid/model.gguf --server --nobrowser --host 0.0.0.0 --port 8081
+./apps/llamafile -m models/mid/model.gguf --server --host 0.0.0.0 --port 8081
 ```
 
 Open <http://127.0.0.1:8081/v1/models> to confirm the API is up. The

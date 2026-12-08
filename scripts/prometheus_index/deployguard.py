@@ -14,6 +14,14 @@
         source the deployed file lists that the candidate drops. Adding sources (or
         reordering them) is accepted: that is how new indexes reach the clone.
 
+    python -m prometheus_index.deployguard ensure-config <drive root> [--plan]
+        The deploy's last step (Richard, 2026-12-08: "If there are ever any missing files, they
+        should be generated new."): create each config file the drive lacks (prometheus.conf,
+        clone.conf, host.conf, index.conf, sources.conf) from the repo default in
+        <drive root>/scripts/defaults/ (copied by the deploy), and log each one. An existing
+        config file is never overwritten. --plan only lists what would be created.
+        Exit 0 when every config exists afterwards, 1 when a default is missing.
+
 Both checks only read files.
 """
 from __future__ import annotations
@@ -22,7 +30,9 @@ import configparser
 import sys
 from pathlib import Path, PurePosixPath
 
-from .fsutil import safe_streams
+import os
+
+from .fsutil import TMP_SUFFIX, atomic_write_bytes, safe_streams
 
 DEPLOY_ROOTS = ("scripts/",)
 # the six drive-root files, by exact name (double-click launchers + plain README.txt)
@@ -82,6 +92,49 @@ def clone_conf_weakens(deployed: str, candidate: str) -> list[str]:
     return why
 
 
+CONFIG_FILES = ("prometheus.conf", "clone.conf", "host.conf", "index.conf", "sources.conf")
+
+
+def ensure_configs(root: Path, plan_only: bool = False) -> tuple[list[str], list[str], list[str]]:
+    """Create config files missing on a drive from scripts/defaults (never overwrites).
+
+    Returns (created, already present, defaults missing).
+    """
+    root = Path(root)
+    created, present, missing = [], [], []
+    for name in CONFIG_FILES:
+        target = root / "config" / name
+        if target.exists():
+            present.append(name)
+            continue
+        default = root / "scripts" / "defaults" / name
+        if not default.is_file():
+            missing.append(name)
+            continue
+        if not plan_only:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = default.read_bytes()
+            # write a temp file then link it into place only if the target is still absent
+            tmp = target.with_name(f"{target.name}.{os.getpid()}{TMP_SUFFIX}")
+            atomic_write_bytes(tmp, data)
+            try:
+                os.link(tmp, target)       # fails if target appeared meanwhile: never overwrite
+            except FileExistsError:
+                present.append(name)
+                tmp.unlink(missing_ok=True)
+                continue
+            except OSError:
+                # file systems without hard links (exFAT): re-check, then rename
+                if target.exists():
+                    present.append(name)
+                    tmp.unlink(missing_ok=True)
+                    continue
+                os.replace(tmp, target)
+            tmp.unlink(missing_ok=True)
+        created.append(name)
+    return created, present, missing
+
+
 def main(argv: list[str] | None = None) -> int:
     safe_streams()
     argv = sys.argv[1:] if argv is None else argv
@@ -97,6 +150,15 @@ def main(argv: list[str] | None = None) -> int:
         for w in why:
             print(f"REFUSED: {w}")
         return 1 if why else 0
+    if argv[:1] == ["ensure-config"] and len(argv) in (2, 3) and (len(argv) == 2 or argv[2] == "--plan"):
+        plan_only = len(argv) == 3
+        created, present, missing = ensure_configs(Path(argv[1]), plan_only)
+        verb = "would create" if plan_only else "created"
+        for n in created:
+            print(f"config/{n} was missing: {verb} it from the repo default (scripts/defaults/{n})")
+        print(f"config: {verb} {len(created)}, already present {len(present)}, "
+              f"no default {len(missing)}" + (f" ({', '.join(missing)})" if missing else ""))
+        return 1 if missing else 0
     print(__doc__.strip(), file=sys.stderr)
     return 2
 

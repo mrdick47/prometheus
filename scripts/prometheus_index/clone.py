@@ -1291,6 +1291,15 @@ def run_cli(a, root: Path, settings: dict, log: Log) -> int:
     drive = carry_drive_files(plan.src_root, plan.dst_root, log)
     if drive["failed"] and code == 0:
         code = 1
+    # missing config files on the target are created from the repo defaults (scripts/defaults,
+    # carried above); an existing config is never overwritten
+    from .deployguard import ensure_configs
+    created, _present, no_default = ensure_configs(plan.dst_root)
+    for n in created:
+        log.info(f"config/{n} was missing on the target: created it from the repo default "
+                 f"(scripts/defaults/{n})")
+    for n in no_default:
+        log.warn(f"config/{n} is missing on the target and there is no default in scripts/defaults")
     carry_models(plan.src_root, plan.dst_root, plan.models, log)   # warnings only
     chat = carry_chat_data(plan.src_root, plan.dst_root, chat_mode, log)
     if chat["failed"] and code == 0:

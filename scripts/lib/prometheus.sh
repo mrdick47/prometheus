@@ -45,6 +45,35 @@ prometheus_die() {
   exit 1
 }
 
+# Richard, 2026-12-08: "If there are ever any missing files, they should be generated new."
+# A config file the launchers and tools read that is missing is created from the repo default
+# in scripts/defaults/ (scripts/ is deployed, config/ is not) and logged; an existing file is
+# never overwritten.
+PROMETHEUS_CONFIG_FILES=(prometheus.conf clone.conf host.conf index.conf sources.conf)
+
+prometheus_restore_missing_configs() {
+  local lib_dir defaults name target tmp
+  lib_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  defaults="${lib_dir}/../defaults"
+  for name in "${PROMETHEUS_CONFIG_FILES[@]}"; do
+    target="${PROMETHEUS_ROOT}/config/${name}"
+    [[ -e "${target}" ]] && continue
+    if [[ ! -f "${defaults}/${name}" ]]; then
+      prometheus_log WARN "config/${name} is missing and there is no default in ${defaults}"
+      continue
+    fi
+    mkdir -p "${PROMETHEUS_ROOT}/config"
+    tmp="${target}.new-$$"
+    cp -- "${defaults}/${name}" "${tmp}"
+    if [[ -e "${target}" ]]; then
+      rm -f -- "${tmp}"
+      continue
+    fi
+    mv -- "${tmp}" "${target}"
+    prometheus_log INFO "config/${name} was missing: created it from the repo default (scripts/defaults/${name})"
+  done
+}
+
 # Load KEY=VALUE from config, then let the environment override.
 prometheus_load_config() {
   local conf="${PROMETHEUS_ROOT}/config/prometheus.conf"
@@ -778,6 +807,7 @@ prometheus_stop_all() {
 
 prometheus_init() {
   PROMETHEUS_ROOT="$(prometheus_detect_root)"
+  prometheus_restore_missing_configs
   prometheus_load_config
   prometheus_apply_defaults
   prometheus_prepare_runtime

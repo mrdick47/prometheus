@@ -4,6 +4,10 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'process-tree.ps1')   # Stop-ProcessTree (shared with torch.ps1)
+# host.conf helpers at the library's top level, so they live in the scope of the script that
+# dot-sources this library. Dot-sourced inside Initialize-Prometheus they were gone once that
+# function returned ("Test-PrometheusAiPermitted is not recognized" in start-ai.ps1).
+. (Join-Path $PSScriptRoot 'hostconf.ps1')
 
 function Get-PrometheusRoot {
     if ($env:PROMETHEUS_ROOT) {
@@ -22,7 +26,10 @@ function Write-PrometheusLog {
     $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
     $line = "[$ts] [$Level] $Message"
     Write-Host $line
-    if ($script:PROMETHEUS_LOG_FILE) {
+    # Safe under StrictMode when no log file is set yet (e.g. while reporting a missing
+    # config): the line still goes to the console.
+    $logFileVar = Get-Variable -Name PROMETHEUS_LOG_FILE -Scope Script -ErrorAction SilentlyContinue
+    if ($logFileVar -and $logFileVar.Value) {
         $dir = Split-Path -Parent $script:PROMETHEUS_LOG_FILE
         if (-not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -35,6 +42,38 @@ function Exit-PrometheusError {
     param([string]$Message)
     Write-PrometheusLog -Level ERROR -Message $Message
     exit 1
+}
+
+# Richard, 2026-12-08: "If there are ever any missing files, they should be generated new."
+# Config files the launchers and tools read, with the repo default kept in scripts\defaults\
+# (scripts\ is deployed, config\ is not). A missing file is created from its default and logged;
+# an existing file is never overwritten.
+$script:PROMETHEUS_CONFIG_FILES = @("prometheus.conf", "clone.conf", "host.conf", "index.conf", "sources.conf")
+
+function Restore-PrometheusMissingConfigs {
+    $defaults = Join-Path (Split-Path -Parent $PSScriptRoot) "defaults"
+    $configDir = Join-Path $script:PROMETHEUS_ROOT "config"
+    foreach ($name in $script:PROMETHEUS_CONFIG_FILES) {
+        $target = Join-Path $configDir $name
+        if (Test-Path -LiteralPath $target) { continue }
+        $source = Join-Path $defaults $name
+        if (-not (Test-Path -LiteralPath $source)) {
+            Write-PrometheusLog -Level WARN -Message "config\$name is missing and there is no default in $defaults"
+            continue
+        }
+        if (-not (Test-Path -LiteralPath $configDir)) {
+            New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+        }
+        # copy to a temp name, then rename, and only if the target still does not exist
+        $tmp = "$target.new-$PID"
+        Copy-Item -LiteralPath $source -Destination $tmp
+        if (Test-Path -LiteralPath $target) {
+            Remove-Item -LiteralPath $tmp -Force
+            continue
+        }
+        Move-Item -LiteralPath $tmp -Destination $target
+        Write-PrometheusLog -Level INFO -Message "config\$name was missing: created it from the repo default (scripts\defaults\$name)"
+    }
 }
 
 function Read-PrometheusConfig {
@@ -729,17 +768,11 @@ function Stop-PrometheusAll {
 
 function Initialize-Prometheus {
     $script:PROMETHEUS_ROOT = Get-PrometheusRoot
+    Restore-PrometheusMissingConfigs
     Read-PrometheusConfig
     Set-PrometheusDefaults
     Initialize-PrometheusRuntime
-    $hostconfLib = Join-Path $script:PROMETHEUS_ROOT "scripts\lib\hostconf.ps1"
-    if (Test-Path -LiteralPath $hostconfLib) {
-        . $hostconfLib
-        Read-PrometheusHostConf
-        Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
-        Write-PrometheusLog -Level INFO -Message "host: $(Get-PrometheusHostname) (host.conf section $($script:HOSTCONF_SECTION))"
-    }
-    else {
-        Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
-    }
+    Read-PrometheusHostConf
+    Write-PrometheusLog -Level INFO -Message "drive root: $($script:PROMETHEUS_ROOT)"
+    Write-PrometheusLog -Level INFO -Message "host: $(Get-PrometheusHostname) (host.conf section $($script:HOSTCONF_SECTION))"
 }

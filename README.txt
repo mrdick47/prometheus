@@ -16,4 +16,6 @@ A window that closes by itself finished without errors.
 More tools (indexes, copying between drives, updates, schedules) are in the scripts folder.
 Copying to another drive with the clone also copies these launchers, this README.txt,
 the scripts folder and the drive's portable tools, so the other drive works on its own.
+Saved chats and the AI chat Memory list stay on this drive (data folder). Copying to
+another drive does not copy them unless clone.conf says chat_data=copy-missing.
 The full manual is README.md.

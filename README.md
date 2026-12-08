@@ -344,6 +344,10 @@ not on I:). Deploys never copy `config\`: the drive file changes in its own appr
 ([Changing a drive's clone.conf](#changing-a-drives-cloneconf)). One-off overrides:
 `index.ps1 clone --headroom-gb N --layout X` (not via `torch clone`).
 
+**Chat history and memory (`chat_data=` in `clone.conf`).** `skip` (default, also when the key is
+missing): `data\chat` is per-drive and never copied. `copy-missing`: copy chats and `memory.json`
+the target lacks; never overwrite, never delete. See [Chat history and memory](#chat-history-and-memory).
+
 **Models (`models=` in `clone.conf`).** After the index clone, the clone copies models from the
 source `models\` in a separate step. `models=smallest` (the default, also when the key is
 missing) picks the single smallest model on the source: an embedding model directory
@@ -584,6 +588,45 @@ model is running it says "No AI model found"; in both cases it shows library sea
 (`Start AI.bat -Tier mid`). `torch ai start -Tier` also starts the model when the chat server is
 already running.
 
+**Thinking toggle:** the **Thinking** switch under the chat box (off by default, remembered by
+the browser) asks the model to reason step by step first: the page sends `"think": true` and
+`rag.py` passes `chat_template_kwargs {"enable_thinking": true}` to llamafile. The reasoning comes
+from llamafile's `reasoning_content` when it sends one, otherwise from the `<think>...</think>`
+text in the reply (`scripts/prometheus_index/thinking.py` captures it and handles a reply with no
+opening tag, an unclosed block and an empty block; what counts as the answer is decided by the
+shared `strip_thinking` in `rag.py`). A reasoning-only reply is still a 502 error when thinking is
+off; with the Thinking switch on it is shown with its thinking and a "No answer" note instead.
+When the page does not send `think`, the server's `Rag.enable_thinking` setting (default false)
+applies. It is shown per answer in a collapsed **Show thinking** disclosure (no disclosure when there is no reasoning) and, as the Qwen model card
+asks, it is never sent back to the model with later questions. All model text is shown as plain
+text (escaped, never run as HTML).
+
+### Chat history and memory
+
+Both stay on the drive the chat server runs from, in `data\chat\` (`CHAT_DATA_DIR` in
+`config\prometheus.conf`; the default is used when the key is missing). Nothing leaves the
+computer and the API only answers on 127.0.0.1.
+
+- **Chats:** every answered question is saved to `data\chat\history\<chat id>.json` (question,
+  answer, thinking and sources). The **Chats** button lists saved chats, opens one (you can keep
+  asking in it) and deletes one; **New chat** starts over.
+- **Don't save this chat:** a per-chat switch next to Thinking (off by default, not remembered for
+  the next chat). While it is on, the page sends `"save": false` and the server writes nothing for
+  that chat; turns saved before it was switched on stay on the drive until the chat is deleted.
+- **Memory:** the **Memory** button shows facts about you (add, edit, delete). They go into the
+  model's instructions in every chat, oldest first, up to `CHAT_MEMORY_MAX_CHARS` characters
+  (1500; the list stops before the first fact that does not fit; 0 = none). The model may
+  suggest a fact (a `REMEMBER:` line, which the page shows as **Remember this?** with **Save to
+  memory** and **Dismiss**); nothing is saved until you click Save. `CHAT_MEMORY_PROPOSALS=0`
+  turns suggestions off.
+- Every write is atomic (temp file in the same folder, fsync, rename). A `memory.json` that cannot
+  be read is kept as `memory.json.corrupt-<time>` instead of being overwritten.
+- **Per drive, by choice:** J: and I: each keep their own history and memory. Deploys never copy
+  `data\` (the deploy guard refuses it), and `torch clone` skips it, so a clone never overwrites or
+  deletes the target's chats or memory. To carry chats to a new drive, set
+  `chat_data=copy-missing` in `clone.conf`: it copies only chats and a `memory.json` that the
+  target does not have yet, and never overwrites or deletes (default `chat_data=skip`).
+
 **AI tiers (low, mid, high):** `-Tier auto` picks the highest tier that fits this computer:
 `high` for an NVIDIA GPU with at least 12 GiB VRAM (POSEIDON's 16 GiB), `mid` for a 6-8 GiB NVIDIA
 GPU or a strong CPU (at least 12 logical processors) with at least 32 GiB RAM, otherwise `low`
@@ -604,8 +647,12 @@ HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`; `tier` 
 come from `run\ai-tier.json`), `/sources`,
 `/query?q=TEXT&k=5&source=a,b` (top chunks with score,
 source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` or `POST /ask` with JSON
-`{"q": TEXT, "history": [...]}` (retrieves, then asks the local LLM on
-8081 to answer with citations; returns 503 when no model runs). Example:
+`{"q": TEXT, "history": [...], "think": false, "save": true, "chat_id": null}` (retrieves, then asks the local
+LLM on 8081 to answer with citations; returns 503 when no model runs; the answer carries
+`thinking`, `memory_proposals` and, when `"save": true`, the saved chat's id), `/chats`,
+`/chats/<id>` (GET, DELETE) and `/memory`, `/memory/<id>` (GET, POST, PUT, DELETE). All requests
+need a `localhost`/`127.0.0.1`/`[::1]` Host, POST and PUT need `Content-Type: application/json`,
+and a write from another site's Origin is refused. Example:
 `Invoke-RestMethod "http://127.0.0.1:8082/query?q=boil+water&k=3&source=zimgit-water_en"`.
 
 **Speed:** search is a brute-force scan of the int8 vectors. On POSEIDON a query over all 50 J:

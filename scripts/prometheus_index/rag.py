@@ -18,9 +18,24 @@ Started and stopped by ``scripts\\torch.ps1 ai start|stop|status``. Standard lib
                              LLAMAFILE_PORT, 8081) to answer from those chunks, with sources.
                              503 when no local model is running; /query always works.
   POST /ask                  JSON {"q": TEXT, "k": 5, "history": [{"role": "user" |
-                             "assistant", "content": TEXT}, ...]}: same as GET /ask, plus the
+                             "assistant", "content": TEXT}, ...], "think": bool,
+                             "chat_id": ID | null, "save": bool}: same as GET /ask, plus the
                              last few conversation turns so follow-up questions keep context.
-                             503 bodies also carry "llm_state".
+                             503 bodies also carry "llm_state". "think": true asks the model to
+                             think first; the reasoning comes back as "thinking", separate from
+                             the answer. With "save" true, "chat_id" names the saved chat to add
+                             to (null = new chat); the saved id comes back as "chat_id".
+                             "memory_proposals" are facts the model suggests remembering; they
+                             are saved only by POST /memory.
+  GET /chats                 saved chats on this drive, newest first
+  GET|DELETE /chats/ID       one saved chat (messages with answer, thinking, sources) / delete it
+  GET /memory                {"facts": [...], "max_chars": N}
+  POST /memory               JSON {"text": TEXT, "source": "user" | "model"}: add a fact
+  PUT|DELETE /memory/ID      JSON {"text": TEXT}: edit a fact / delete it
+                             Chat and memory files live under CHAT_DATA_DIR (data/chat) on the
+                             drive; see chatstore.py. All POST/PUT need a JSON Content-Type and
+                             a local Host (localhost, 127.0.0.1, [::1]), and a same-host Origin
+                             when the browser sends one.
 
 Search is the indexer's brute-force int8 scan (store.search) over every searched index, so
 latency grows with the number of chunks; narrow it with &source= on large drive sets.
@@ -43,10 +58,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import ops
+from .chatstore import (DEFAULT_MEMORY_MAX_CHARS, ChatStore, StoreError, clean_fact_text,
+                        data_dir, memory_prompt, valid_chat_id)
 from .config import discover_sources, drives_from, find_root, load_settings
 from .fsutil import safe_streams
 from .embed import load_embedder
 from .lockfile import pid_alive
+from .thinking import align_with_stripper, split_thinking
 
 PROMPT = ("You answer questions using only the numbered excerpts from an offline library. "
           "Cite excerpts like [1]. If the excerpts do not contain the answer, say so.")
@@ -58,6 +76,14 @@ MAX_POST_BYTES = 64 * 1024
 MAX_HISTORY_TURNS = 6
 MAX_TURN_CHARS = 2000
 ALLOWED_HOSTS = ("localhost", "127.0.0.1", "[::1]")   # Host header values (any port) we answer
+MEMORY_PROPOSAL_PROMPT = (
+    " If the user states a lasting fact about themselves that would help in later chats (for "
+    "example a medical condition, where they live or a skill), you may suggest saving it by "
+    "ending your reply with one line: REMEMBER: <the fact>. Suggest at most one, only for "
+    "facts the user said about themselves, never for library content. The user decides.")
+MEMORY_USE_PROMPT = " Use these facts only when they are relevant to the question."
+PROPOSAL_RE = re.compile(r"^[ \t>*_-]*REMEMBER:[ \t]*(.+?)[ \t*_]*$", re.I | re.M)
+MAX_PROPOSALS = 3
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -103,6 +129,49 @@ def kiwix_url(base: str | None, zim_name: str, path: str) -> str | None:
     return f"{base.rstrip('/')}/content/{urllib.parse.quote(book)}/{urllib.parse.quote(path)}"
 
 
+def conf_int(conf: dict, key: str, default: int) -> int:
+    """A non-negative integer setting; the default when missing or not a number."""
+    try:
+        return max(0, int(str(conf.get(key, "")).strip()))
+    except ValueError:
+        return default
+
+
+def extract_proposals(answer: str, known: list[str] | None = None) -> tuple[str, list[str]]:
+    """Take "REMEMBER: fact" lines out of an answer.
+
+    Returns (answer without those lines, up to MAX_PROPOSALS new facts). Facts already saved
+    (ignoring case) are dropped. Nothing is written here: the page shows each proposal with a
+    confirm button and only the user's click saves it (POST /memory).
+    """
+    seen = {k.casefold() for k in (known or [])}
+    found = []
+    for m in PROPOSAL_RE.finditer(answer or ""):
+        fact = clean_fact_text(m.group(1).strip().strip('"'))
+        if fact and fact.casefold() not in seen:
+            seen.add(fact.casefold())
+            found.append(fact)
+    rest = PROPOSAL_RE.sub("", answer or "")
+    rest = re.sub(r"\n{3,}", "\n\n", rest).strip()
+    return rest, found[:MAX_PROPOSALS]
+
+
+def reply_parts(message: dict) -> tuple[str, str, bool]:
+    """(answer, thinking, truncated) from an OpenAI-style chat message.
+
+    The answer is always ``strip_thinking(content)``. The thinking is llamafile / llama.cpp's
+    separate "reasoning_content" when it sends one, otherwise the <think> text that
+    ``thinking.py`` captures; it is dropped if the capture disagrees with ``strip_thinking``.
+    """
+    content = message.get("content") if isinstance(message, dict) else None
+    content = content if isinstance(content, str) else ""
+    reasoning = message.get("reasoning_content") if isinstance(message, dict) else None
+    split = align_with_stripper(split_thinking(content), strip_thinking, content)
+    thinking = (reasoning.strip() if isinstance(reasoning, str) and reasoning.strip()
+                else split.thinking)
+    return strip_thinking(content), thinking, split.truncated
+
+
 def clean_history(raw) -> list[dict]:
     """Last few well-formed user/assistant turns from a POST /ask body (anything else dropped)."""
     if not isinstance(raw, list):
@@ -140,7 +209,10 @@ def read_pid(path: Path | None) -> int | None:
 class Rag:
     def __init__(self, sources, emb, kiwix_base: str | None = None, llm_url: str | None = None,
                  llm_timeout: float = 120.0, llamafile_pid_files: list[Path] | None = None,
-                 tier_state_files: list[Path] | None = None, enable_thinking: bool = False):
+                 tier_state_files: list[Path] | None = None, enable_thinking: bool = False,
+                 store: ChatStore | None = None,
+                 memory_max_chars: int = DEFAULT_MEMORY_MAX_CHARS,
+                 memory_proposals: bool = True):
         seen, self.sources = set(), []
         for s in sources:   # same id on two drives (J: and its I: clone): first drive wins
             if s.reason or s.id in seen or not (s.index_dir / "state.db").is_file():
@@ -154,6 +226,9 @@ class Rag:
         self.llamafile_pid_files = list(llamafile_pid_files or [])
         self.tier_state_files = list(tier_state_files or [])
         self.enable_thinking = enable_thinking   # asked of the model; answers are stripped anyway
+        self.store = store             # chat history + memory (None: features off)
+        self.memory_max_chars = memory_max_chars
+        self.memory_proposals = memory_proposals
         self.lock = threading.Lock()   # one search at a time: the scan is memory-bound anyway
 
     def tier_state(self) -> dict:
@@ -173,7 +248,7 @@ class Rag:
     def info(self) -> dict:
         state = self.llm_state()
         info = {"ok": True, "sources": len(self.sources), "model": getattr(self.emb, "name", None),
-                "llm": state == LLM_UP, "llm_state": state}
+                "llm": state == LLM_UP, "llm_state": state, "chat_store": self.store is not None}
         info.update(self.tier_state())
         return info
 
@@ -234,8 +309,24 @@ class Rag:
         except OSError:
             return False
 
+    def system_prompt(self, has_history: bool) -> tuple[str, int, list[str]]:
+        """(system prompt, facts included, all saved fact texts)."""
+        prompt = PROMPT + (FOLLOW_UP_PROMPT if has_history else "")
+        facts = self.store.list_facts() if self.store else []
+        if self.store and self.memory_proposals:
+            prompt += MEMORY_PROPOSAL_PROMPT
+        block, used = memory_prompt(facts, self.memory_max_chars)
+        if block:
+            prompt += MEMORY_USE_PROMPT + "\n\n" + block
+        return prompt, used, [f["text"] for f in facts]
+
     def ask(self, q: str, k: int = 5, only: list[str] | None = None,
-            history: list[dict] | None = None) -> tuple[int, dict]:
+            history: list[dict] | None = None, think: bool | None = None) -> tuple[int, dict]:
+        """Retrieve, then ask the local LLM.
+
+        ``think`` is the page's Thinking switch for this request; None uses the server's
+        ``enable_thinking`` hook (default false).
+        """
         state = self.llm_state()
         if state != LLM_UP:
             error = ("the AI model is still starting" if state == LLM_LOADING else
@@ -246,22 +337,35 @@ class Rag:
         hits = self.query(retrieval_text(q, history), k, only)
         ctx = "\n\n".join(f"[{i + 1}] {h['title'] or h['path']} ({h['source']})\n{h['snippet']}"
                           for i, h in enumerate(hits))
-        messages = [{"role": "system", "content": PROMPT + (FOLLOW_UP_PROMPT if history else "")}]
-        messages += history
+        system, facts_used, known = self.system_prompt(bool(history))
+        messages = [{"role": "system", "content": system}]
+        messages += history   # answers only: clean_history already stripped any reasoning
         messages.append({"role": "user", "content": f"Excerpts:\n{ctx}\n\nQuestion: {q}"})
+        want_thinking = self.enable_thinking if think is None else bool(think)
         body = json.dumps({"model": "local", "temperature": 0.2, "messages": messages,
-                           "chat_template_kwargs": {"enable_thinking": self.enable_thinking}}).encode()
+                           "chat_template_kwargs": {"enable_thinking": want_thinking}}).encode()
         req = urllib.request.Request(self.llm_url.rstrip("/") + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=self.llm_timeout) as r:
                 resp = json.loads(r.read().decode("utf-8"))
-            answer = strip_thinking(resp["choices"][0]["message"]["content"])
+            message = resp["choices"][0]["message"]
+            if not isinstance(message, dict):
+                raise ValueError("no message in the reply")
         except Exception as e:
             return 502, {"error": f"LLM call failed: {type(e).__name__}: {e}", "sources": hits}
-        if not answer:
+        answer, thinking, truncated = reply_parts(message)
+        proposals = []
+        if self.store and self.memory_proposals:
+            answer, proposals = extract_proposals(answer, known)
+        if not want_thinking:
+            thinking, truncated = "", False   # thinking off: no reasoning in the reply (as in #33)
+        if not answer and not thinking:
+            # #33's rule; with thinking on, a reasoning-only reply is shown with its thinking
             return 502, {"error": "the model returned no answer (only reasoning)", "sources": hits}
-        return 200, {"answer": answer, "sources": hits}
+        return 200, {"answer": answer, "thinking": thinking or None,
+                     "thinking_truncated": truncated, "memory_proposals": proposals,
+                     "memory_facts_used": facts_used, "sources": hits}
 
 
 def make_handler(rag: Rag, default_k: int = 5):
@@ -280,6 +384,7 @@ def make_handler(rag: Rag, default_k: int = 5):
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
 
@@ -310,6 +415,96 @@ def make_handler(rag: Rag, default_k: int = 5):
             name = host.rsplit(":", 1)[0] if not host.endswith("]") and ":" in host else host
             return name in ALLOWED_HOSTS
 
+        def _origin_ok(self) -> bool:
+            """A browser on another site cannot post here: if an Origin is sent it must be this
+            server's own (same host and port, http)."""
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            o = urllib.parse.urlsplit(origin)
+            host = (self.headers.get("Host") or "").strip().lower()
+            return o.scheme == "http" and o.netloc.lower() == host
+
+        def _store_route(self, method: str, path: str) -> bool:
+            """/chats and /memory (GET, POST, PUT, DELETE). False when the path is not ours."""
+            parts = path.strip("/").split("/")
+            if parts[0] not in ("chats", "memory") or len(parts) > 2:
+                return False
+            try:
+                self._store_dispatch(method, parts)
+            except Exception as e:  # never let one request kill the server
+                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            return True
+
+        def _store_dispatch(self, method: str, parts: list[str]) -> None:
+            if method in ("POST", "PUT"):
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    return self._send(415, {"error": "Content-Type must be application/json"})
+            if method != "GET" and not self._origin_ok():
+                return self._send(403, {"error": "cross-site request refused"})
+            store = rag.store
+            if store is None:
+                return self._send(503, {"error": "chat history and memory are not available"})
+            item = parts[1] if len(parts) == 2 else None
+            try:
+                if parts[0] == "chats":
+                    if item is None and method == "GET":
+                        return self._send(200, {"chats": store.list_chats()})
+                    if item is not None and not valid_chat_id(item):
+                        return self._send(400, {"error": "invalid chat id"})
+                    if item is not None and method == "GET":
+                        chat = store.get_chat(item)
+                        return self._send(200, chat) if chat else self._send(
+                            404, {"error": "no such chat"})
+                    if item is not None and method == "DELETE":
+                        if store.delete_chat(item):
+                            return self._send(200, {"deleted": item})
+                        return self._send(404, {"error": "no such chat"})
+                    return self._send(405, {"error": "method not allowed"})
+                # memory
+                if item is None and method == "GET":
+                    return self._send(200, {"facts": store.list_facts(),
+                                            "max_chars": rag.memory_max_chars})
+                if item is None and method == "POST":
+                    body, err = self._json_body()
+                    if err:
+                        return self._send(*err)
+                    fact, created = store.add_fact(body.get("text"),
+                                                   str(body.get("source") or "user"))
+                    return self._send(201 if created else 200,
+                                      {"fact": fact, "created": created})
+                if item is not None and method in ("PUT", "DELETE"):
+                    if method == "DELETE":
+                        if store.delete_fact(item):
+                            return self._send(200, {"deleted": item})
+                        return self._send(404, {"error": "no such fact"})
+                    body, err = self._json_body()
+                    if err:
+                        return self._send(*err)
+                    fact = store.update_fact(item, body.get("text"))
+                    return self._send(200, {"fact": fact}) if fact else self._send(
+                        404, {"error": "no such fact"})
+                return self._send(405, {"error": "method not allowed"})
+            except StoreError as e:
+                return self._send(400, {"error": str(e)})
+
+        def _json_body(self):
+            """(body dict, None) or (None, (code, error object)). Content type already checked."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_POST_BYTES:
+                return None, (413, {"error": "request body too large"})
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (UnicodeDecodeError, ValueError):
+                return None, (400, {"error": "body must be JSON"})
+            if not isinstance(body, dict):
+                return None, (400, {"error": "body must be a JSON object"})
+            return body, None
+
         @staticmethod
         def _k(raw, default: int) -> int:
             return max(1, min(50, int(raw if raw is not None else default)))
@@ -332,6 +527,8 @@ def make_handler(rag: Rag, default_k: int = 5):
                     return self._send(200, rag.info())
                 if u.path == "/sources":
                     return self._send(200, rag.list_sources())
+                if u.path.startswith(("/chats", "/memory")) and self._store_route("GET", u.path):
+                    return None
                 if u.path in ("/query", "/ask"):
                     if not q:
                         return self._send(400, {"error": "missing q"})
@@ -345,32 +542,40 @@ def make_handler(rag: Rag, default_k: int = 5):
                     res["seconds"] = round(time.time() - t0, 3)
                     return self._send(code, res)
                 return self._send(404, {"error": "unknown path", "paths": ["/", "/health", "/sources",
-                                                                          "/query?q=", "/ask?q="]})
+                                                                          "/query?q=", "/ask?q=", "/chats",
+                                                                          "/memory"]})
             except Exception as e:  # never let one request kill the server
                 return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
+        def do_PUT(self):
+            self._write_method("PUT")
+
+        def do_DELETE(self):
+            self._write_method("DELETE")
+
+        def _write_method(self, method: str) -> None:
+            if not self._host_ok():
+                return self._send(403, {"error": "unexpected Host header (use localhost or 127.0.0.1)"})
+            if not self._store_route(method, urllib.parse.urlparse(self.path).path):
+                return self._send(404, {"error": "unknown path"})
+
         def do_POST(self):
-            """POST /ask with JSON {"q", "k"?, "history"?, "source"?} (used by the chat page)."""
+            """POST /ask with JSON {"q", "k"?, "history"?, "source"?, "think"?, "save"?,
+            "chat_id"?} (used by the chat page), and POST /memory."""
             if not self._host_ok():
                 return self._send(403, {"error": "unexpected Host header (use localhost or 127.0.0.1)"})
             u = urllib.parse.urlparse(self.path)
             if u.path != "/ask":
-                return self._send(404, {"error": "unknown path", "paths": ["POST /ask"]})
+                if self._store_route("POST", u.path):
+                    return None
+                return self._send(404, {"error": "unknown path", "paths": ["POST /ask",
+                                                                          "POST /memory"]})
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return self._send(415, {"error": "Content-Type must be application/json"})
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = -1
-            if length < 0 or length > MAX_POST_BYTES:
-                return self._send(413, {"error": "request body too large"})
-            try:
-                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            except (UnicodeDecodeError, ValueError):
-                return self._send(400, {"error": "body must be JSON"})
-            if not isinstance(body, dict):
-                return self._send(400, {"error": "body must be a JSON object"})
+            body, err = self._json_body()
+            if err:
+                return self._send(*err)
             q = body.get("q")
             q = q.strip() if isinstance(q, str) else ""
             if not q:
@@ -382,12 +587,34 @@ def make_handler(rag: Rag, default_k: int = 5):
             src = body.get("source")
             only = [x for x in src.split(",") if x] if isinstance(src, str) and src else None
             history = clean_history(body.get("history"))
+            think = body.get("think") if isinstance(body.get("think"), bool) else None
+            save = body.get("save") is True
+            chat_id = body.get("chat_id")
+            save_echo = None
+            if not save and valid_chat_id(chat_id):
+                # "Don't save this chat", but this chat is already on the drive: give its id
+                # back so switching saving on again continues in the same chat
+                if rag.store is not None and rag.store.get_chat(chat_id) is not None:
+                    save_echo = chat_id
+            if save:
+                if chat_id is not None and not valid_chat_id(chat_id):
+                    return self._send(400, {"error": "invalid chat id"})
+                if not self._origin_ok():
+                    return self._send(403, {"error": "cross-site request refused"})
             try:
                 t0 = time.time()
-                code, res = rag.ask(q, k, only, history)
+                code, res = rag.ask(q, k, only, history, think=think)
                 res["query"] = q
+                if code == 200 and not save and save_echo is not None:
+                    res["chat_id"] = save_echo
+                if code == 200 and save and rag.store is not None:
+                    chat = rag.store.append_turn(chat_id, q, res["answer"],
+                                                 res.get("thinking") or "", res.get("sources"))
+                    res["chat_id"] = chat["id"]
                 res["seconds"] = round(time.time() - t0, 3)
                 return self._send(code, res)
+            except StoreError as e:
+                return self._send(400, {"error": str(e)})
             except Exception as e:  # never let one request kill the server
                 return self._send(500, {"error": f"{type(e).__name__}: {e}"})
 
@@ -444,7 +671,10 @@ def main(argv: list[str] | None = None) -> int:
     rag = Rag(srcs, emb,
               kiwix_base=a.kiwix_url or f"http://127.0.0.1:{conf.get('KIWIX_PORT', '8080')}",
               llm_url=a.llm_url or f"http://127.0.0.1:{conf.get('LLAMAFILE_PORT', '8081')}",
-              llamafile_pid_files=pid_files, tier_state_files=tier_files)
+              llamafile_pid_files=pid_files, tier_state_files=tier_files,
+              store=ChatStore(data_dir(root, conf)),
+              memory_max_chars=conf_int(conf, "CHAT_MEMORY_MAX_CHARS", DEFAULT_MEMORY_MAX_CHARS),
+              memory_proposals=conf.get("CHAT_MEMORY_PROPOSALS", "1").strip() != "0")
     port = a.port or int(conf.get("RAG_PORT") or 8082)
     srv = ThreadingHTTPServer((a.host, port), make_handler(rag, a.k))
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] RAG listening on http://{a.host}:{port}/ "

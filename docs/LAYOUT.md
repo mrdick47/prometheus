@@ -31,6 +31,8 @@ PROMETHEUS/                  # volume root, also the git repo root
   config/host.conf           # optional per-host schedule and heat limits
   config/sources.conf        # catalog URLs (empty until Phase 2)
   docs/                      # emergency README and printable quick start
+  data/chat/                 # per-drive user data: chat history + memory (not in git,
+                             # never deployed, skipped by the clone by default)
   run/                       # created at runtime: PID files, update.lock, logs (not in git)
   README.md
 ```
@@ -54,7 +56,8 @@ data directory.
 
 Not tracked (see `.gitignore`): `*.zim`, OSM tiles (`*.pmtiles`,
 `*.mbtiles`, `*.pbf`), model files (`*.gguf`, `*.llamafile`, and similar
-weights), ISOs, vector index data, and `run/`.
+weights), ISOs, vector index data, `run/`, and `data/` (chat history and memory, which stay on
+each drive; see README "Chat history and memory").
 
 ## Binary placement
 

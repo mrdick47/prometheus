@@ -253,14 +253,191 @@
   }
   .filled-button:hover { background: var(--primary-hover); }
   .filled-button:disabled { opacity: 0.45; cursor: default; }
+  .text-button {
+    border: 0;
+    border-radius: 20px;
+    padding: 6px 12px;
+    background: transparent;
+    color: var(--primary);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .text-button:hover { background: var(--surface-highest); }
+  .tonal-button {
+    border: 0;
+    border-radius: 20px;
+    padding: 6px 14px;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tonal-button:hover { filter: brightness(1.15); }
+
+  /* Thinking: collapsed disclosure per message (only when the model wrote reasoning). */
+  .thoughts {
+    margin-bottom: 10px;
+    padding: 6px 12px;
+    border-left: 3px solid var(--outline);
+    border-radius: 4px 12px 12px 4px;
+    background: var(--surface);
+  }
+  .thoughts summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--on-surface-variant);
+  }
+  .thoughts-body {
+    margin-top: 6px;
+    font-size: 14px;
+    color: var(--on-surface-variant);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  /* Thinking switch in the composer (Material 3 switch). */
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--on-surface-variant);
+    font-size: 14px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .switch .track {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    border: 2px solid var(--outline);
+    background: var(--surface-highest);
+    transition: background 0.15s;
+  }
+  .switch .track::after {
+    content: "";
+    position: absolute;
+    top: 4px;
+    left: 4px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--outline);
+    transition: transform 0.15s, background 0.15s;
+  }
+  .switch input:checked + .track { background: var(--primary); border-color: var(--primary); }
+  .switch input:checked + .track::after { transform: translateX(20px); background: var(--on-primary); }
+  .switch input:focus-visible + .track { outline: 2px solid var(--primary); outline-offset: 2px; }
+  .composer-tools {
+    max-width: 880px;
+    margin: 0 auto 8px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  /* Memory proposals under an answer: saved only after the user clicks Save. */
+  .proposal {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .proposal .proposal-text { flex: 1; min-width: 200px; font-size: 14px; }
+
+  /* Side sheet: saved chats and the Memory list. */
+  .side-sheet {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(380px, 100%);
+    padding: 16px;
+    overflow-y: auto;
+    background: var(--surface-high);
+    box-shadow: var(--shadow);
+    z-index: 10;
+  }
+  .side-sheet[hidden] { display: none; }
+  .sheet-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .sheet-head h2 { flex: 1; margin: 0; font-size: 18px; font-weight: 500; }
+  .sheet-note { font-size: 13px; color: var(--on-surface-variant); margin: 0 0 12px; }
+  .list { margin: 0; padding: 0; list-style: none; }
+  .list li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    background: var(--surface);
+  }
+  .list li.current { outline: 2px solid var(--primary); }
+  .list .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .list .open-chat {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--on-surface);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .list .meta { display: block; font-size: 12px; color: var(--on-surface-variant); }
+  .list input, .add-fact input {
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-bottom: 2px solid var(--outline);
+    border-radius: 8px 8px 0 0;
+    background: var(--surface-highest);
+    color: var(--on-surface);
+    font: inherit;
+  }
+  .list input:focus, .add-fact input:focus { outline: 0; border-bottom-color: var(--primary); }
+  .add-fact { display: flex; gap: 8px; margin-bottom: 12px; }
 </style>
 </head>
 <body>
 <header class="app-bar">
   <h1><span class="brand">Prometheus</span> Library Chat</h1>
   <span id="model-chip" class="chip" data-state="unknown"><span class="dot"></span><span id="model-chip-text">Checking AI model&hellip;</span></span>
+  <button id="chats-button" class="icon-button" type="button" aria-controls="chats-sheet" aria-expanded="false">Chats</button>
+  <button id="memory-button" class="icon-button" type="button" aria-controls="memory-sheet" aria-expanded="false">Memory</button>
   <button id="theme-toggle" class="icon-button" type="button" aria-label="Switch between dark and light theme">Light theme</button>
 </header>
+<aside id="chats-sheet" class="side-sheet" hidden aria-label="Saved chats">
+  <div class="sheet-head">
+    <h2>Chats</h2>
+    <button id="new-chat" class="tonal-button" type="button">New chat</button>
+    <button class="text-button sheet-close" type="button" data-sheet="chats-sheet">Close</button>
+  </div>
+  <p class="sheet-note">Saved on this drive (data\chat). Nothing leaves this computer.</p>
+  <ul id="chat-list" class="list"></ul>
+</aside>
+<aside id="memory-sheet" class="side-sheet" hidden aria-label="Memory">
+  <div class="sheet-head">
+    <h2>Memory</h2>
+    <button class="text-button sheet-close" type="button" data-sheet="memory-sheet">Close</button>
+  </div>
+  <p id="memory-note" class="sheet-note">Facts about you that the AI is told in every chat. Saved on this drive only.</p>
+  <form id="add-fact" class="add-fact" autocomplete="off">
+    <input id="fact-input" maxlength="300" aria-label="New fact" placeholder="e.g. I am allergic to penicillin">
+    <button class="tonal-button" type="submit">Add</button>
+  </form>
+  <ul id="fact-list" class="list"></ul>
+</aside>
 <main id="scroll">
   <div class="thread" id="thread">
     <div class="welcome">
@@ -270,6 +447,18 @@
   </div>
 </main>
 <div class="composer">
+  <div class="composer-tools">
+    <label class="switch" title="Let the model think step by step before it answers (slower). The thinking is shown under &quot;Show thinking&quot; and is never sent back to the model.">
+      <input id="think-toggle" type="checkbox">
+      <span class="track"></span>
+      <span>Thinking</span>
+    </label>
+    <label class="switch" title="When on, new questions in this chat are not written to the drive. Turns already saved stay saved until you delete the chat.">
+      <input id="no-save-toggle" type="checkbox">
+      <span class="track"></span>
+      <span>Don&rsquo;t save this chat</span>
+    </label>
+  </div>
   <form id="ask-form" autocomplete="off">
     <div class="field">
       <label for="question">Your question</label>
@@ -295,8 +484,24 @@
   var chip = document.getElementById('model-chip');
   var chipText = document.getElementById('model-chip-text');
   var themeToggle = document.getElementById('theme-toggle');
+  var thinkToggle = document.getElementById('think-toggle');
+  var chatsButton = document.getElementById('chats-button');
+  var memoryButton = document.getElementById('memory-button');
+  var chatList = document.getElementById('chat-list');
+  var factList = document.getElementById('fact-list');
+  var factForm = document.getElementById('add-fact');
+  var factInput = document.getElementById('fact-input');
+  var memoryNote = document.getElementById('memory-note');
+  var welcome = thread.querySelector('.welcome');
 
-  var history = [];      // earlier turns: {role: 'user'|'assistant', content: '...'}
+  // Earlier turns sent back to the model: {role, content} with the ANSWER only. Thinking is
+  // never added here (the Qwen model card says not to send reasoning back).
+  var history = [];
+  var currentChatId = null;   // saved chat on this drive (null = a new chat on the next answer)
+  var noSaveToggle = document.getElementById('no-save-toggle');
+
+  // ---- "Don't save this chat": off by default, per chat (never remembered across chats) ---
+  function saving() { return !noSaveToggle.checked; }
   var modelState = 'unknown';
   var tierLabel = '';
   var busy = false;
@@ -314,6 +519,12 @@
     var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     applyTheme(next);
     try { window.localStorage.setItem('prometheus-chat-theme', next); } catch (e) { /* ignore */ }
+  });
+
+  // ---- thinking switch: off by default, remembered on this browser ----------------------
+  try { thinkToggle.checked = window.localStorage.getItem('prometheus-chat-think') === 'on'; } catch (e) { /* ignore */ }
+  thinkToggle.addEventListener('change', function () {
+    try { window.localStorage.setItem('prometheus-chat-think', thinkToggle.checked ? 'on' : 'off'); } catch (e) { /* ignore */ }
   });
 
   // ---- helpers -----------------------------------------------------------------------
@@ -384,9 +595,59 @@
     card.appendChild(list);
   }
 
-  function showAnswer(card, answer, sources) {
+  // All model text (answer, thinking, proposals) goes in through textContent, so the browser
+  // shows it as plain text: HTML in it is escaped, never run.
+  function addThinking(card, thinking, truncated) {
+    if (typeof thinking !== 'string' || !thinking.trim()) { return; }   // no thinking: no toggle
+    var details = el('details', 'thoughts');
+    var summary = el('summary', null, 'Show thinking');
+    details.appendChild(summary);
+    details.appendChild(el('div', 'thoughts-body', thinking));
+    if (truncated) { details.appendChild(el('div', 'meta', '(The model stopped while still thinking.)')); }
+    details.addEventListener('toggle', function () {
+      summary.textContent = details.open ? 'Hide thinking' : 'Show thinking';
+    });
+    card.appendChild(details);
+  }
+
+  function addProposals(card, proposals) {
+    if (!proposals || !proposals.length) { return; }
+    proposals.forEach(function (text) {
+      if (typeof text !== 'string' || !text) { return; }
+      var box = el('div', 'proposal');
+      box.appendChild(el('span', 'proposal-text', 'Remember this? \u201c' + text + '\u201d'));
+      var save = el('button', 'tonal-button', 'Save to memory');
+      save.type = 'button';
+      var dismiss = el('button', 'text-button', 'Dismiss');
+      dismiss.type = 'button';
+      save.addEventListener('click', function () {
+        save.disabled = true;
+        dismiss.disabled = true;
+        sendJson('POST', '/memory', {text: text, source: 'model'}).then(function (r) {
+          box.textContent = '';
+          box.appendChild(el('span', 'proposal-text', r.status === 200 || r.status === 201 ?
+            'Saved to memory: \u201c' + text + '\u201d' :
+            'Could not save: ' + ((r.data && r.data.error) || 'error')));
+          if (isOpen('memory-sheet')) { loadFacts(); }
+        }).catch(function () {
+          save.disabled = false;
+          dismiss.disabled = false;
+        });
+      });
+      dismiss.addEventListener('click', function () { box.remove(); });
+      box.appendChild(save);
+      box.appendChild(dismiss);
+      card.appendChild(box);
+    });
+  }
+
+  function showAnswer(card, answer, sources, thinking, truncated, proposals) {
     card.textContent = '';
-    card.appendChild(el('div', 'answer', answer));
+    addThinking(card, thinking, truncated);
+    card.appendChild(el('div', 'answer', answer ||
+      (thinking ? 'No answer: the model only produced thinking (open "Show thinking" above). ' +
+        'Try again with Thinking off.' : '')));
+    addProposals(card, proposals);
     addSources(card, sources, 'Sources');
   }
 
@@ -395,6 +656,12 @@
     card.classList.add('notice');
     card.appendChild(el('div', 'answer', message));
     addSources(card, results, 'Library search results (no AI answer)');
+  }
+
+  function sendJson(method, url, body) {
+    var options = {method: method, headers: {'Content-Type': 'application/json'}};
+    if (body !== undefined) { options.body = JSON.stringify(body); }
+    return getJson(url, options);
   }
 
   function getJson(url, options) {
@@ -466,12 +733,21 @@
     getJson('/ask', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({q: question, history: turns})
+      body: JSON.stringify({q: question, history: turns, think: thinkToggle.checked,
+                            save: saving(), chat_id: currentChatId})
     }).then(function (r) {
       if (r.status === 200 && typeof r.data.answer === 'string') {
-        showAnswer(card, r.data.answer, r.data.sources);
-        history.push({role: 'user', content: question});
-        history.push({role: 'assistant', content: r.data.answer});
+        showAnswer(card, r.data.answer, r.data.sources, r.data.thinking,
+                   r.data.thinking_truncated, r.data.memory_proposals);
+        if (r.data.answer) {
+          history.push({role: 'user', content: question});
+          history.push({role: 'assistant', content: r.data.answer});   // answer only
+        }
+        if (typeof r.data.chat_id === 'string') { currentChatId = r.data.chat_id; }
+        // "Don't save this chat": the server answers with the id only if this chat is already
+        // saved (then saving on again continues it); a chat that was never saved has no id.
+        if (!saving() && typeof r.data.chat_id !== 'string') { currentChatId = null; }
+        if (isOpen('chats-sheet')) { loadChats(); }
         setModelState('up');
         return null;
       }
@@ -510,6 +786,173 @@
   input.addEventListener('input', function () {
     input.style.height = '';
     input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+  });
+
+  // ---- side sheets: saved chats and memory ----------------------------------------------
+  function isOpen(id) { return !document.getElementById(id).hidden; }
+
+  function openSheet(id, open) {
+    ['chats-sheet', 'memory-sheet'].forEach(function (other) {
+      var show = other === id && open;
+      document.getElementById(other).hidden = !show;
+      (other === 'chats-sheet' ? chatsButton : memoryButton).setAttribute('aria-expanded', show ? 'true' : 'false');
+    });
+    if (open && id === 'chats-sheet') { loadChats(); }
+    if (open && id === 'memory-sheet') { loadFacts(); }
+  }
+  chatsButton.addEventListener('click', function () { openSheet('chats-sheet', !isOpen('chats-sheet')); });
+  memoryButton.addEventListener('click', function () { openSheet('memory-sheet', !isOpen('memory-sheet')); });
+  Array.prototype.forEach.call(document.querySelectorAll('.sheet-close'), function (button) {
+    button.addEventListener('click', function () { openSheet(button.getAttribute('data-sheet'), false); });
+  });
+
+  function listMessage(list, text) {
+    list.textContent = '';
+    list.appendChild(el('li', 'meta', text));
+  }
+
+  function clearThread() {
+    thread.textContent = '';
+    if (welcome) { thread.appendChild(welcome); }
+    history = [];
+  }
+
+  function newChat() {
+    if (busy) { return; }
+    currentChatId = null;
+    noSaveToggle.checked = false;   // a new chat starts with saving on
+    clearThread();
+    openSheet('chats-sheet', false);
+    input.focus();
+  }
+  document.getElementById('new-chat').addEventListener('click', newChat);
+
+  function openChat(id) {
+    if (busy) { return; }
+    getJson('/chats/' + encodeURIComponent(id), {cache: 'no-store'}).then(function (r) {
+      if (r.status !== 200 || !r.data || !Array.isArray(r.data.messages)) {
+        listMessage(chatList, 'Could not open that chat.');
+        return;
+      }
+      clearThread();
+      currentChatId = id;
+      noSaveToggle.checked = false;   // a saved chat keeps being saved unless you switch this on
+      var question = null;
+      r.data.messages.forEach(function (m) {
+        if (!m || typeof m.content !== 'string') { return; }
+        if (m.role === 'user') {
+          addUserMessage(m.content);
+          question = m.content;
+        } else if (m.role === 'assistant') {
+          var row = el('div', 'row assistant');
+          var card = el('div', 'card');
+          row.appendChild(card);
+          thread.appendChild(row);
+          showAnswer(card, m.content, m.sources, m.thinking, false, null);
+          if (question !== null && m.content) {
+            history.push({role: 'user', content: question});
+            history.push({role: 'assistant', content: m.content});   // never the thinking
+          }
+          question = null;
+        }
+      });
+      openSheet('chats-sheet', false);
+      scrollToEnd();
+    }).catch(function () { listMessage(chatList, 'Could not reach the chat server.'); });
+  }
+
+  function deleteChat(id, title) {
+    if (!window.confirm('Delete the chat \u201c' + title + '\u201d from this drive?')) { return; }
+    sendJson('DELETE', '/chats/' + encodeURIComponent(id)).then(function () {
+      if (currentChatId === id) { newChat(); openSheet('chats-sheet', true); } else { loadChats(); }
+    });
+  }
+
+  function loadChats() {
+    getJson('/chats', {cache: 'no-store'}).then(function (r) {
+      if (r.status !== 200 || !r.data || !Array.isArray(r.data.chats)) {
+        listMessage(chatList, (r.data && r.data.error) || 'Chat history is not available.');
+        return;
+      }
+      chatList.textContent = '';
+      if (!r.data.chats.length) { listMessage(chatList, 'No saved chats yet.'); return; }
+      r.data.chats.forEach(function (c) {
+        var item = el('li', c.id === currentChatId ? 'current' : null);
+        var open = el('button', 'open-chat grow');
+        open.type = 'button';
+        open.appendChild(el('span', null, c.title));
+        open.appendChild(el('span', 'meta', String(c.updated || '').replace('T', ' ').slice(0, 16) +
+                                         ' \u00b7 ' + c.messages + ' messages'));
+        open.addEventListener('click', function () { openChat(c.id); });
+        var del = el('button', 'text-button', 'Delete');
+        del.type = 'button';
+        del.setAttribute('aria-label', 'Delete chat ' + c.title);
+        del.addEventListener('click', function () { deleteChat(c.id, c.title); });
+        item.appendChild(open);
+        item.appendChild(del);
+        chatList.appendChild(item);
+      });
+    }).catch(function () { listMessage(chatList, 'Could not reach the chat server.'); });
+  }
+
+  function factRow(fact) {
+    var item = el('li');
+    var text = el('span', 'grow', fact.text);
+    var edit = el('button', 'text-button', 'Edit');
+    edit.type = 'button';
+    var del = el('button', 'text-button', 'Delete');
+    del.type = 'button';
+    edit.addEventListener('click', function () {
+      var field = el('input');
+      field.value = fact.text;
+      field.maxLength = 300;
+      field.setAttribute('aria-label', 'Edit fact');
+      var save = el('button', 'tonal-button', 'Save');
+      save.type = 'button';
+      var cancel = el('button', 'text-button', 'Cancel');
+      cancel.type = 'button';
+      item.textContent = '';
+      item.appendChild(field);
+      item.appendChild(save);
+      item.appendChild(cancel);
+      field.focus();
+      save.addEventListener('click', function () {
+        sendJson('PUT', '/memory/' + encodeURIComponent(fact.id), {text: field.value}).then(loadFacts);
+      });
+      cancel.addEventListener('click', loadFacts);
+    });
+    del.addEventListener('click', function () {
+      if (!window.confirm('Delete this fact from memory?')) { return; }
+      sendJson('DELETE', '/memory/' + encodeURIComponent(fact.id)).then(loadFacts);
+    });
+    item.appendChild(text);
+    item.appendChild(edit);
+    item.appendChild(del);
+    return item;
+  }
+
+  function loadFacts() {
+    getJson('/memory', {cache: 'no-store'}).then(function (r) {
+      if (r.status !== 200 || !r.data || !Array.isArray(r.data.facts)) {
+        listMessage(factList, (r.data && r.data.error) || 'Memory is not available.');
+        return;
+      }
+      memoryNote.textContent = 'Facts about you that the AI is told in every chat (oldest first, up to ' +
+        r.data.max_chars + ' characters). Saved on this drive only.';
+      factList.textContent = '';
+      if (!r.data.facts.length) { listMessage(factList, 'Nothing saved yet.'); return; }
+      r.data.facts.forEach(function (f) { factList.appendChild(factRow(f)); });
+    }).catch(function () { listMessage(factList, 'Could not reach the chat server.'); });
+  }
+
+  factForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var text = factInput.value.trim();
+    if (!text) { return; }
+    sendJson('POST', '/memory', {text: text, source: 'user'}).then(function () {
+      factInput.value = '';
+      loadFacts();
+    });
   });
 
   pollHealth();

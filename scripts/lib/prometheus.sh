@@ -665,11 +665,13 @@ prometheus_resolve_tier_model() {
 
 # Full GPU offload for llamafile 0.10.7 (docs/support.md: NVIDIA and AMD need "-ngl 999" for
 # maximum offloading; Apple Metal offloads by default; llamafile silently falls back to the
-# CPU when no GPU backend can be set up). Added only when this computer has a GPU llamafile can
-# use, so CPU-only hosts start as before. LLAMAFILE_GPU_OFFLOAD (config/prometheus.conf):
+# CPU when no GPU backend can be set up). LLAMAFILE_GPU_OFFLOAD (config/prometheus.conf):
 # auto (default) | always | never.
 LLAMAFILE_GPU_OFFLOAD_ARGS=(-ngl 999)
 
+# Pure: true when one of the tokens already chooses GPU layers or the backend, in any form:
+# "-ngl 0", "-ngl=999", "--gpu-layers=0", "--n-gpu-layers", "--gpu disabled", "--gpu=auto",
+# "-c", "--cpu".
 prometheus_llamafile_args_set_gpu() {
   local t k
   for t in "$@"; do
@@ -682,34 +684,53 @@ prometheus_llamafile_args_set_gpu() {
   return 1
 }
 
-prometheus_gpu_for_offload() {
-  local vram
-  vram="$(prometheus_nvidia_vram_gb 2>/dev/null || printf '0')"
-  if prometheus_ge "${vram:-0}" 0.1; then
-    return 0
-  fi
-  prometheus_detect_gpu
-  [[ "${PROMETHEUS_HAS_DISCRETE_GPU}" = "1" ]]
-}
-
-# Prints the GPU offload arguments to append (nothing when none).
-prometheus_gpu_offload_args() {
-  local mode="${LLAMAFILE_GPU_OFFLOAD:-auto}"
+# Pure decision. Arguments: MODE (LLAMAFILE_GPU_OFFLOAD), GPU_TIER (1 = the selected tier runs
+# on a GPU: NVIDIA VRAM > 0 or a detected GPU; 0 = CPU tier), then the LLAMAFILE_ARGS tokens.
+# Prints "-ngl" and "999" (one per line) only when MODE is always, or MODE is auto and
+# GPU_TIER is 1; never when the tokens already set a GPU option, and never for MODE never.
+prometheus_gpu_offload_decision() {
+  local mode=$1 gpu_tier=$2
+  shift 2
   mode="$(printf '%s' "${mode}" | tr '[:upper:]' '[:lower:]')"
   case "${mode}" in
+    always) ;;
+    auto) [[ "${gpu_tier}" = "1" ]] || return 0 ;;
+    *) return 0 ;;
+  esac
+  if prometheus_llamafile_args_set_gpu "$@"; then
+    return 0
+  fi
+  printf '%s\n' "${LLAMAFILE_GPU_OFFLOAD_ARGS[@]}"
+}
+
+# 1 when NVIDIA VRAM > 0 or a discrete / Apple GPU is detected, else 0.
+prometheus_gpu_tier_detected() {
+  local vram
+  vram="$(prometheus_nvidia_vram_gb 2>/dev/null || printf '0')"
+  if [[ "${vram}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && prometheus_ge "${vram}" 0.1; then
+    printf '1\n'
+    return
+  fi
+  prometheus_detect_gpu
+  if [[ "${PROMETHEUS_HAS_DISCRETE_GPU}" = "1" ]]; then
+    printf '1\n'
+  else
+    printf '0\n'
+  fi
+}
+
+# Prints the GPU offload arguments to append for this computer (nothing when none).
+prometheus_gpu_offload_args() {
+  local mode="${LLAMAFILE_GPU_OFFLOAD:-auto}" gpu_tier
+  case "$(printf '%s' "${mode}" | tr '[:upper:]' '[:lower:]')" in
     auto|always|never) ;;
     *)
       prometheus_log WARN "LLAMAFILE_GPU_OFFLOAD=${mode} is not auto, always or never; using auto"
       mode=auto
       ;;
   esac
-  [[ "${mode}" = never ]] && return 0
-  if prometheus_llamafile_args_set_gpu "$@"; then
-    return 0
-  fi
-  if [[ "${mode}" = always ]] || prometheus_gpu_for_offload; then
-    printf '%s\n' "${LLAMAFILE_GPU_OFFLOAD_ARGS[@]}"
-  fi
+  gpu_tier="$(prometheus_gpu_tier_detected)"
+  prometheus_gpu_offload_decision "${mode}" "${gpu_tier}" "$@"
 }
 
 prometheus_next_tier() {
@@ -918,6 +939,9 @@ prometheus_stop_all() {
 prometheus_init() {
   PROMETHEUS_ROOT="$(prometheus_detect_root)"
   prometheus_restore_missing_configs
+  if [[ ! -f "${PROMETHEUS_ROOT}/config/prometheus.conf" ]]; then
+    prometheus_flush_pending_log   # say what was created or skipped before dying
+  fi
   prometheus_load_config
   prometheus_apply_defaults
   prometheus_prepare_runtime

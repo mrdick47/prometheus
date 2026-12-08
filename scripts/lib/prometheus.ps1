@@ -630,13 +630,14 @@ function Start-PrometheusLlamafileOnce {
 
 # Full GPU offload for llamafile 0.10.7. Its docs (docs/support.md) say NVIDIA and AMD owners
 # need "-ngl 999" to enable maximum offloading (Apple Metal offloads by default), and that
-# llamafile silently falls back to the CPU when no GPU backend can be set up. We still add it
-# only when this computer has a GPU llamafile can use, so CPU-only hosts start as before.
+# llamafile silently falls back to the CPU when no GPU backend can be set up.
 # LLAMAFILE_GPU_OFFLOAD in config\prometheus.conf: auto (default) | always | never.
 $script:LLAMAFILE_GPU_OFFLOAD_ARGS = @("-ngl", "999")
 
 function Test-PrometheusLlamafileArgsSetGpu {
-    # True when LLAMAFILE_ARGS already chooses GPU layers or the backend; then leave it alone.
+    # Pure: true when one of the tokens already chooses GPU layers or the backend, in any form:
+    # "-ngl 0", "-ngl=999", "--gpu-layers=0", "--n-gpu-layers", "--gpu disabled", "--gpu=auto",
+    # "-c", "--cpu".
     param([string[]]$Tokens)
     foreach ($t in $Tokens) {
         $k = ($t -split '=', 2)[0].ToLower().Replace('_', '-')
@@ -645,8 +646,22 @@ function Test-PrometheusLlamafileArgsSetGpu {
     return $false
 }
 
-function Test-PrometheusGpuForOffload {
-    # NVIDIA GPU (nvidia-smi or the Windows display-adapter registry), or a discrete / Apple GPU.
+function Get-PrometheusGpuOffloadDecision {
+    # Pure decision. Mode = LLAMAFILE_GPU_OFFLOAD; GpuTier = $true when the selected tier runs
+    # on a GPU (NVIDIA VRAM > 0 or a detected GPU); ArgTokens = the LLAMAFILE_ARGS tokens.
+    # Returns @("-ngl", "999") only when Mode is always, or Mode is auto and GpuTier is true;
+    # never when the tokens already set a GPU option, and never for Mode never.
+    param([string]$Mode, [bool]$GpuTier, [string[]]$ArgTokens = @())
+    $m = ($Mode + "").Trim().ToLower()
+    if ($m -eq "always") { }
+    elseif ($m -eq "auto") { if (-not $GpuTier) { return @() } }
+    else { return @() }
+    if (Test-PrometheusLlamafileArgsSetGpu -Tokens $ArgTokens) { return @() }
+    return $script:LLAMAFILE_GPU_OFFLOAD_ARGS
+}
+
+function Test-PrometheusGpuTierDetected {
+    # $true when NVIDIA VRAM > 0 or a discrete / Apple GPU is detected.
     if ((Get-PrometheusNvidiaVramGb) -gt 0) { return $true }
     Get-PrometheusGpu
     return ($script:PROMETHEUS_HAS_DISCRETE_GPU -eq 1)
@@ -663,12 +678,7 @@ function Get-PrometheusGpuOffloadArgs {
         Write-PrometheusLog -Level WARN -Message "LLAMAFILE_GPU_OFFLOAD=$mode is not auto, always or never; using auto"
         $mode = "auto"
     }
-    if ($mode -eq "never") { return @() }
-    if (Test-PrometheusLlamafileArgsSetGpu -Tokens $ArgTokens) { return @() }
-    if ($mode -eq "always" -or (Test-PrometheusGpuForOffload)) {
-        return $script:LLAMAFILE_GPU_OFFLOAD_ARGS
-    }
-    return @()
+    return @(Get-PrometheusGpuOffloadDecision -Mode $mode -GpuTier (Test-PrometheusGpuTierDetected) -ArgTokens $ArgTokens)
 }
 
 function Get-PrometheusNextTier {
@@ -836,6 +846,9 @@ function Stop-PrometheusAll {
 function Initialize-Prometheus {
     $script:PROMETHEUS_ROOT = Get-PrometheusRoot
     Restore-PrometheusMissingConfigs
+    if (-not (Test-Path -LiteralPath (Join-Path $script:PROMETHEUS_ROOT "config\prometheus.conf"))) {
+        Write-PrometheusPendingLog   # say what was created or skipped before failing
+    }
     Read-PrometheusConfig
     Set-PrometheusDefaults
     Initialize-PrometheusRuntime

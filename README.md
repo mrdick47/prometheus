@@ -735,7 +735,7 @@ start scripts add `-ngl 999` themselves:
   start as before.
 - `always`: always add `-ngl 999`. `never`: never add it.
 - If `LLAMAFILE_ARGS` already sets `-ngl`, `--gpu-layers`, `--n-gpu-layers`, `--gpu` or `--cpu`,
-  nothing is added. The llamafile start line in `prometheus.log` says whether GPU offload was added.
+  in any form (`-ngl 0` and `--gpu=disabled` included), nothing is added, even with `always`. The llamafile start line in `prometheus.log` says whether GPU offload was added.
 
 ### Changing a drive's clone.conf
 

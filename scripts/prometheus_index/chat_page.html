@@ -95,6 +95,12 @@
     flex: 1;
   }
   .app-bar h1 .brand { color: var(--primary); font-weight: 700; }
+  .not-saved {
+    display: inline-block; margin-top: 8px; padding: 2px 10px; border-radius: 8px;
+    font-size: 0.75rem; font-weight: 500; letter-spacing: 0.02em;
+    background: var(--surface-highest); color: var(--on-surface-variant);
+    border: 1px solid var(--outline);
+  }
   .chip {
     display: inline-flex;
     align-items: center;
@@ -651,6 +657,15 @@
     addSources(card, sources, 'Sources');
   }
 
+  // The answer came back but the server could not write it to the drive (saved: false).
+  function addNotSavedBadge(card, reason) {
+    var badge = el('span', 'not-saved', 'Not saved');
+    badge.title = 'This answer is shown but was not saved to this drive' +
+      (reason ? ': ' + reason : '.');
+    badge.setAttribute('role', 'status');
+    card.appendChild(badge);
+  }
+
   function showNotice(card, message, results) {
     card.textContent = '';
     card.classList.add('notice');
@@ -743,6 +758,7 @@
           history.push({role: 'user', content: question});
           history.push({role: 'assistant', content: r.data.answer});   // answer only
         }
+        if (r.data.saved === false) { addNotSavedBadge(card, r.data.save_error); }
         if (typeof r.data.chat_id === 'string') { currentChatId = r.data.chat_id; }
         // "Don't save this chat": the server answers with the id only if this chat is already
         // saved (then saving on again continues it); a chat that was never saved has no id.

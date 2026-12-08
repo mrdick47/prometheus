@@ -10,7 +10,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\torch.ps1" ai 
 set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" (
     echo.
-    echo AI search (RAG): http://127.0.0.1:%APORT%/
+    echo AI search ^(RAG^): http://127.0.0.1:%APORT%/
 )
 if not "%RC%"=="0" (
     echo.

@@ -200,7 +200,7 @@ def test_root_launchers_pause_behavior():
     assert 'findstr /b /i "KIWIX_PORT=" "%~dp0config\\prometheus.conf"' in root["Start Library.bat"]
     assert "echo Library: http://127.0.0.1:%KPORT%/" in root["Start Library.bat"]
     assert 'findstr /b /i "RAG_PORT=" "%~dp0config\\prometheus.conf"' in root["Start AI.bat"]
-    assert "echo AI search (RAG): http://127.0.0.1:%APORT%/" in root["Start AI.bat"]
+    assert "echo AI search ^(RAG^): http://127.0.0.1:%APORT%/" in root["Start AI.bat"]
     # Search: double-click (no arguments) always pauses; with arguments only on error
     sb = root["Search.bat"]
     assert 'set "DBL=1"' in sb

@@ -56,7 +56,7 @@ Kiwix web server (browse and full-text search the ZIMs in a web browser)
   kiwix firewall add|remove|status             the one LAN rule: inbound TCP 8080, Private
                                                profile, LocalSubnet only (add/remove: elevated)
 
-Local AI (RAG search API on 127.0.0.1:8082; optional llamafile LLM on 8081)
+Local AI (library chat page + RAG JSON API on 127.0.0.1:8082; optional llamafile LLM on 8081)
   ai start [-Drive I:\] [-Tier low|mid|high]   -Tier also starts a llamafile model if present
   ai stop | ai status | ai serve               serve = run the RAG server in this window (debug)
   ai query "<text>" [-K 5] [-Source a,b]       uses the running server, else searches directly
@@ -333,6 +333,36 @@ function Invoke-Kiwix([string[]]$A) {
 }
 
 # ---- ai (RAG + optional llamafile) -------------------------------------------------------
+function Test-PortOpen([int]$Port) {
+    # TCP connect only (no HTTP): a llamafile that is still loading its model already listens
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync('127.0.0.1', $Port)
+        return ($task.Wait(1000) -and $client.Connected)
+    } catch {
+        return $false
+    } finally {
+        $client.Dispose()
+    }
+}
+function Start-AiTierModel([string]$Tier) {
+    # with -Tier, start llamafile for that tier (start-ai.ps1 falls back to mid, then low)
+    if (-not $Tier) { return }
+    $conf = Read-Conf $Root
+    if (Test-Http "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])/v1/models") { Write-Host "llamafile already running on port $($conf['LLAMAFILE_PORT'])"; return }
+    # llamafile on localhost too (prometheus.conf's PROMETHEUS_BIND=0.0.0.0 is for the
+    # older launchers; the environment wins over the file)
+    $savedBind = $env:PROMETHEUS_BIND; $env:PROMETHEUS_BIND = '127.0.0.1'
+    try { & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $Tier | Out-Host; $lrc = $LASTEXITCODE }
+    finally { $env:PROMETHEUS_BIND = $savedBind }
+    if ($lrc -ne 0) {
+        if (Test-PortOpen ([int]$conf['LLAMAFILE_PORT'])) {
+            Write-Host 'llamafile is still loading its model; the chat page says so until it is ready'
+        } else {
+            Write-Host 'llamafile did not start (no model?); the chat page and /query work without it'
+        }
+    }
+}
 function Invoke-Ai([string[]]$A) {
     $sub = if ($A.Count) { $A[0].ToLower() } else { 'status' }
     $conf = Read-Conf $Root
@@ -341,7 +371,11 @@ function Invoke-Ai([string[]]$A) {
     $url = "http://127.0.0.1:$port"
     switch ($sub) {
         'start' {
-            if (Get-PidFromFile $pidFile) { Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"; return 0 }
+            if (Get-PidFromFile $pidFile) {
+                Write-Host "RAG already running (PID $(Get-PidFromFile $pidFile)) at $url/"
+                Start-AiTierModel (Get-Opt $A '-Tier')
+                return 0
+            }
             $py = Get-Py
             $logDir = Join-Path $Root 'run\logs'
             # loopback only: rag.py refuses any other --host, and nothing here reads PROMETHEUS_BIND
@@ -356,15 +390,7 @@ function Invoke-Ai([string[]]$A) {
             for ($i = 0; $i -lt 240 -and -not (Test-Http "$url/health"); $i++) { Start-Sleep -Milliseconds 500 }
             if (-not (Test-Http "$url/health")) { Write-Host "RAG did not start; see $logDir\rag.log and rag-console.log.err, or run it in the foreground: torch.ps1 ai serve"; return 1 }
             Write-Host "RAG PID $rpid at $url/  (try: $url/query?q=water+purification)"
-            $tier = Get-Opt $A '-Tier'
-            if ($tier) {
-                # llamafile on localhost too (prometheus.conf's PROMETHEUS_BIND=0.0.0.0 is for the
-                # older launchers; the environment wins over the file)
-                $savedBind = $env:PROMETHEUS_BIND; $env:PROMETHEUS_BIND = '127.0.0.1'
-                try { & (Join-Path $ScriptDir 'start-ai.ps1') -Tier $tier | Out-Host; $lrc = $LASTEXITCODE }
-                finally { $env:PROMETHEUS_BIND = $savedBind }
-                if ($lrc -ne 0) { Write-Host 'llamafile did not start (no model?); /query works without it' }
-            }
+            Start-AiTierModel (Get-Opt $A '-Tier')
             return 0
         }
         'serve' {

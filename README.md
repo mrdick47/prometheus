@@ -51,7 +51,7 @@ drive, with a short plain-text `README.txt`:
 | --- | --- | --- |
 | `Start Library.bat` | Start the library (Kiwix) -> http://127.0.0.1:8080/ | `scripts\torch.ps1 kiwix start` |
 | `Stop Library.bat` | Stop the library | `scripts\torch.ps1 kiwix stop` |
-| `Start AI.bat` | Start the RAG search API -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start` |
+| `Start AI.bat` | Start the AI chat (chat server, plus the low-tier llamafile model when double-clicked) and open the library chat page -> http://127.0.0.1:8082/ | `scripts\torch.ps1 ai start -Tier low` |
 | `Search.bat` | Search the indexes from a window (asks for the text when double-clicked) | `scripts\torch.ps1 query "<text>"` |
 | `README.txt` | This short guide, in plain text | |
 
@@ -561,7 +561,7 @@ torch kiwix firewall remove     # delete it (elevated); already gone = nothing c
 ## Local AI (RAG and llamafile)
 
 ```powershell
-torch ai start                       # RAG search API on http://127.0.0.1:8082/ (J: indexes)
+torch ai start                       # library chat page + JSON API on http://127.0.0.1:8082/ (J: indexes)
 torch ai start -Drive I:\          # also search I: sources that J: lacks (same source: J: copy wins)
 torch ai status
 torch ai query "how to set a broken leg" -K 5 -Source wikipedia_en_medicine_maxi,armypubs_en_all
@@ -570,8 +570,20 @@ torch ai stop
 torch ai serve                       # run the RAG server in this window (debugging)
 ```
 
-HTTP API (JSON): `/health`, `/sources`, `/query?q=TEXT&k=5&source=a,b` (top chunks with score,
-source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` (retrieves, then asks the local LLM on
+**Library chat page:** open `http://127.0.0.1:8082/` in a browser (the drive-root `Start AI.bat`
+opens it). It is a dark-by-default Material 3 style chat page (light theme via the toggle) served by
+`scripts/prometheus_index/rag.py` from `scripts/prometheus_index/chat_page.html`: ask a question,
+see the answer with clickable Kiwix source links, and ask follow-ups (the last few turns are sent
+along). While the llamafile model is loading the page says "AI model is still starting…", and when no
+model is running it says "No AI model found"; in both cases it shows library search results instead.
+`Start AI.bat` with no arguments runs `ai start -Tier low`; with arguments they are passed through
+(`Start AI.bat -Tier mid`). `torch ai start -Tier` also starts the model when the chat server is
+already running.
+
+HTTP API (JSON): `/health` (`llm_state` is `up`, `loading` or `missing`), `/sources`,
+`/query?q=TEXT&k=5&source=a,b` (top chunks with score,
+source, title, path, snippet and a Kiwix link), `/ask?q=TEXT` or `POST /ask` with JSON
+`{"q": TEXT, "history": [...]}` (retrieves, then asks the local LLM on
 8081 to answer with citations; returns 503 when no model runs). Example:
 `Invoke-RestMethod "http://127.0.0.1:8082/query?q=boil+water&k=3&source=zimgit-water_en"`.
 

@@ -715,6 +715,15 @@ as the repo's `config\`; a test keeps the two equal).
   repo default in `scripts\defaults\` otherwise; the log says which one was used. So a clone
   target gets the source drive's `clone.conf` (for example I:, a copy of J:'s plus `models=all`)
   rather than the repo default. `clone --plan` lists the configs it would create.
+- **Clone exit code:** when the clone skipped a missing config on the target (no no-overwrite
+  placement was available), it logs a WARN naming those files and exits 1, even if the indexes
+  were copied. The copied indexes stay. A config with no default anywhere (the source drive has
+  no `scripts\defaults\` and no config of its own) is logged as a WARN only and does not change
+  the exit code.
+- **Shell start scripts and Python:** `deployguard ensure-config` exits 3 when a file was
+  skipped or has no default, and python exits 1 when it cannot load the module. The shell
+  start scripts treat only 0 and 3 as "ensure-config ran"; on any other exit code they
+  create the missing configs with hard links (`ln`) instead.
 - **Never overwrite:** each new file is written to a uniquely named temp file and then placed
   only if the target is still absent: a hard link (`os.link`), or, on file systems without hard
   links (exFAT), `os.rename` on Windows (which fails when the target exists) or
@@ -726,7 +735,7 @@ as the repo's `config\`; a test keeps the two equal).
 
 llamafile 0.10.7's docs (`docs/support.md`) say owners of NVIDIA and AMD cards need `-ngl 999` to
 enable maximum offloading, Apple Metal offloads by default, and llamafile silently falls back to
-the CPU when no GPU backend can be set up. `LLAMAFILE_ARGS` stays `--server --nobrowser`; the
+the CPU when no GPU backend can be set up. `LLAMAFILE_ARGS` stays `--server`; the
 start scripts add `-ngl 999` themselves:
 
 - `LLAMAFILE_GPU_OFFLOAD=auto` (default): add `-ngl 999` when this computer has a GPU llamafile
@@ -736,6 +745,49 @@ start scripts add `-ngl 999` themselves:
 - `always`: always add `-ngl 999`. `never`: never add it.
 - If `LLAMAFILE_ARGS` already sets `-ngl`, `--gpu-layers`, `--n-gpu-layers`, `--gpu` or `--cpu`,
   in any form (`-ngl 0` and `--gpu=disabled` included), nothing is added, even with `always`. The llamafile start line in `prometheus.log` says whether GPU offload was added.
+
+### llamafile arguments (LLAMAFILE_ARGS)
+
+The pinned llamafile 0.10.7 (source tag 0.10.7, `llamafile/args.cpp`) accepts `--server`, which
+selects server mode, but does not know `--nobrowser`: it exits with
+`error: invalid argument: --nobrowser`. The repo default is now `LLAMAFILE_ARGS=--server`
+(`config/prometheus.conf` and `scripts/defaults/prometheus.conf`).
+
+A drive config written earlier can still say `LLAMAFILE_ARGS=--server --nobrowser`. The
+PowerShell and shell launchers drop `--nobrowser` (also `--nobrowser=...`) from LLAMAFILE_ARGS
+before starting llamafile and log `WARN LLAMAFILE_ARGS: dropping --nobrowser, ...`, so those
+drives keep working without a config change.
+
+When a tier's model fails to start, the tier-fallback message ("high tier failed to load ... fell
+back to mid") and the final tier state include the first non-empty line of
+`run\logs\llamafile.log.err` (the model's stderr on Windows), or of `llamafile.log` when there
+is no `.err` file (the shell launchers merge stderr into the log), for example
+`high tier failed to load (llamafile: error: invalid argument: --nobrowser), fell back to mid`.
+
+### llamafile health wait by tier
+
+The start scripts wait for llamafile's `/v1/models` to answer. The wait is tier-aware:
+
+| Tier | Default wait |
+|------|--------------|
+| high | 180 s |
+| mid  | 45 s |
+| low  | 45 s |
+
+45 s was too short for the high tier (9B Q5) on POSEIDON's RTX 4070 Ti SUPER. Override with
+`LLAMAFILE_HEALTH_TIMEOUT` (every tier) or `LLAMAFILE_HEALTH_TIMEOUT_HIGH`, `_MID`, `_LOW` in
+`config\prometheus.conf`. `HEALTH_TIMEOUT_SEC` still applies to kiwix-serve and the RAG server.
+The wait ends early when the llamafile process exits; then the next lower tier is tried. A model
+that is still loading when the wait ends is left running, and `run\ai-tier.json` says
+"model still loading".
+
+`/health` refreshes that reason: when `llm_state` is `up` and `tier_reason` still says
+"model still loading", it reports "model ready (finished loading after the start script's health
+wait)" and rewrites `run\ai-tier.json` the same way.
+
+llamafile 0.10.7 on Windows writes its output to `run\logs\llamafile.log.err`, and
+`llamafile.log` stays empty. The tier-fallback messages read the first non-empty line of
+`llamafile.log.err` first, and fall back to `llamafile.log` only when `.err` is missing or empty.
 
 ### Changing a drive's clone.conf
 
@@ -794,7 +846,7 @@ against a byte-exact copy of the deployed file (`tests/index/fixtures/`).
   Raw commands if no script runs:
   `apps\windows-x86_64\kiwix-serve.exe --port 8080 J:\library\*.zim` (Linux:
   `./apps/linux-x86_64/kiwix-serve --port 8080 library/*.zim`), and
-  `models\mid\<model>.llamafile --server --nobrowser --host 127.0.0.1 --port 8081`.
+  `models\mid\<model>.llamafile --server --host 127.0.0.1 --port 8081`.
 - Self-updater: `scripts\update.ps1` / `scripts/update [--dry-run]`, schedule with
   `install-schedule`; one host at a time via `run\update.lock\`.
 - Tracking: Linear project [Prometheus](https://linear.app/bacon-lab/project/prometheus-ecc96b9a459b)

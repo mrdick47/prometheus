@@ -298,6 +298,7 @@
 
   var history = [];      // earlier turns: {role: 'user'|'assistant', content: '...'}
   var modelState = 'unknown';
+  var tierLabel = '';
   var busy = false;
 
   // ---- theme: dark by default --------------------------------------------------------
@@ -408,20 +409,29 @@
   function setModelState(state) {
     modelState = state;
     chip.setAttribute('data-state', state);
+    var text;
     if (state === 'up') {
-      chipText.textContent = 'AI model ready';
+      text = 'AI model ready';
     } else if (state === 'loading') {
-      chipText.textContent = MSG_LOADING;
+      text = MSG_LOADING;
     } else if (state === 'missing') {
-      chipText.textContent = MSG_MISSING;
+      text = MSG_MISSING;
     } else {
-      chipText.textContent = 'Checking AI model\u2026';
+      text = 'Checking AI model\u2026';
     }
+    chipText.textContent = tierLabel ? text + ' \u00b7 ' + tierLabel : text;
+  }
+
+  function setTier(data) {
+    var tier = data && typeof data.tier === 'string' ? data.tier : '';
+    tierLabel = tier && tier !== 'none' ? 'tier: ' + tier : '';
+    chip.title = data && typeof data.tier_reason === 'string' ? data.tier_reason : '';
   }
 
   function pollHealth() {
     getJson('/health', {cache: 'no-store'}).then(function (r) {
       var state = r.data && r.data.llm_state;
+      setTier(r.data);
       setModelState(state === 'up' || state === 'loading' || state === 'missing' ? state : 'missing');
     }).catch(function () {
       setModelState('unknown');

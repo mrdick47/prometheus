@@ -431,7 +431,9 @@ def build_plan(o: Options, log: Log, settings: dict) -> Plan:
 #   smallest (default)  the single smallest model in the source models\ (embedding model
 #                       directory, .llamafile or .gguf), plus what loads it
 #   none                copy no models
-#   name1, name2, ...   explicit files or embedding-model directories under models\
+#   all                 every model in the source models\ (embedding models and tier models)
+#   name1, name2, ...   explicit files or embedding-model directories under models\; a tier
+#                       folder name (low, high, mid) means every model in models\<tier>\
 # A model is fitted into the budget left after the index plan. It never excludes an index,
 # and a model problem (missing, does not fit, copy error) is a warning, never a clone failure.
 MODEL_WEIGHT_SUFFIXES = (".llamafile", ".llamafile.exe", ".gguf", ".onnx", ".safetensors", ".bin")
@@ -556,6 +558,13 @@ def _explicit_units(src_root: Path, names: list[str], units: list[ModelUnit],
             continue
         hit = [u for u in units if u.name.lower() == n.lower()
                or Path(u.name).name.lower() == n.lower()]
+        if not hit and "/" not in n and (base / n).is_dir():
+            # a tier folder (models=low,high): every model inside models\<tier>\
+            prefix = n.lower() + "/"
+            hit = [u for u in units if u.name.lower().startswith(prefix)]
+            if not hit:
+                mp.warnings.append(f"models={raw}: no model in {base / n}")
+                continue
         if not hit:
             f = base / n
             if f.is_file():   # an explicit companion-type file (e.g. tokenizer.json)
@@ -577,7 +586,13 @@ def plan_models(src_root: Path, dst_root: Path, preset: Preset, plan: Plan) -> M
         mp.reason = "models=none"
         return mp
     units = model_units(src_root)
-    if setting.lower() == "smallest":
+    if setting.lower() == "all":
+        if not units:
+            mp.action = "skip"
+            mp.reason = "no model in the source models\\"
+            return mp
+        chosen = list(units)
+    elif setting.lower() == "smallest":
         if not units:
             mp.action = "skip"
             mp.reason = "no model in the source models\\"

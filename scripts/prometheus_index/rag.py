@@ -116,7 +116,8 @@ def read_pid(path: Path | None) -> int | None:
 
 class Rag:
     def __init__(self, sources, emb, kiwix_base: str | None = None, llm_url: str | None = None,
-                 llm_timeout: float = 120.0, llamafile_pid_files: list[Path] | None = None):
+                 llm_timeout: float = 120.0, llamafile_pid_files: list[Path] | None = None,
+                 tier_state_files: list[Path] | None = None):
         seen, self.sources = set(), []
         for s in sources:   # same id on two drives (J: and its I: clone): first drive wins
             if s.reason or s.id in seen or not (s.index_dir / "state.db").is_file():
@@ -128,12 +129,29 @@ class Rag:
         self.llm_url = llm_url
         self.llm_timeout = llm_timeout
         self.llamafile_pid_files = list(llamafile_pid_files or [])
+        self.tier_state_files = list(tier_state_files or [])
         self.lock = threading.Lock()   # one search at a time: the scan is memory-bound anyway
+
+    def tier_state(self) -> dict:
+        """tier / tier_reason written by start-ai (run/ai-tier.json); nulls when absent."""
+        for f in self.tier_state_files:
+            try:
+                data = json.loads(f.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                tier = data.get("tier")
+                reason = data.get("tier_reason")
+                return {"tier": tier if isinstance(tier, str) else None,
+                        "tier_reason": reason if isinstance(reason, str) else None}
+        return {"tier": None, "tier_reason": None}
 
     def info(self) -> dict:
         state = self.llm_state()
-        return {"ok": True, "sources": len(self.sources), "model": getattr(self.emb, "name", None),
+        info = {"ok": True, "sources": len(self.sources), "model": getattr(self.emb, "name", None),
                 "llm": state == LLM_UP, "llm_state": state}
+        info.update(self.tier_state())
+        return info
 
     def list_sources(self) -> list[dict]:
         from .store import IndexStore
@@ -381,10 +399,11 @@ def main(argv: list[str] | None = None) -> int:
     srcs = discover_sources(drives, settings=settings)
     # start-ai.ps1 / start-ai.sh write <drive>/run/llamafile.pid on the drive they run from
     pid_files = [d / "run" / "llamafile.pid" for d in drives]
+    tier_files = [d / "run" / "ai-tier.json" for d in drives]
     rag = Rag(srcs, emb,
               kiwix_base=a.kiwix_url or f"http://127.0.0.1:{conf.get('KIWIX_PORT', '8080')}",
               llm_url=a.llm_url or f"http://127.0.0.1:{conf.get('LLAMAFILE_PORT', '8081')}",
-              llamafile_pid_files=pid_files)
+              llamafile_pid_files=pid_files, tier_state_files=tier_files)
     port = a.port or int(conf.get("RAG_PORT") or 8082)
     srv = ThreadingHTTPServer((a.host, port), make_handler(rag, a.k))
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] RAG listening on http://{a.host}:{port}/ "

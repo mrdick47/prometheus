@@ -57,7 +57,7 @@ Kiwix web server (browse and full-text search the ZIMs in a web browser)
                                                profile, LocalSubnet only (add/remove: elevated)
 
 Local AI (library chat page + RAG JSON API on 127.0.0.1:8082; optional llamafile LLM on 8081)
-  ai start [-Drive I:\] [-Tier low|mid|high]   -Tier also starts a llamafile model if present
+  ai start [-Drive I:\] [-Tier auto|low|mid|high]  -Tier also starts a llamafile model (auto = highest tier that fits)
   ai stop | ai status | ai serve               serve = run the RAG server in this window (debug)
   ai query "<text>" [-K 5] [-Source a,b]       uses the running server, else searches directly
 "@
@@ -346,7 +346,7 @@ function Test-PortOpen([int]$Port) {
     }
 }
 function Start-AiTierModel([string]$Tier) {
-    # with -Tier, start llamafile for that tier (start-ai.ps1 falls back to mid, then low)
+    # with -Tier auto|low|mid|high, start llamafile; auto picks the highest tier that fits (GPU VRAM, RAM, CPU)
     if (-not $Tier) { return }
     $conf = Read-Conf $Root
     if (Test-Http "http://127.0.0.1:$($conf['LLAMAFILE_PORT'])/v1/models") { Write-Host "llamafile already running on port $($conf['LLAMAFILE_PORT'])"; return }

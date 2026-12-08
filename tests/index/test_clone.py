@@ -836,6 +836,13 @@ DRIVE_FILES_EXCLUDED = (
 # now copies it (see test_clone_models.py).
 
 
+def test_clone_root_files_include_stop_ai():
+    from prometheus_index.clone import ROOT_FILES
+    assert "Stop AI.bat" in ROOT_FILES
+    assert sorted(ROOT_FILES) == ["README.txt", "Search.bat", "Start AI.bat", "Start Library.bat",
+                                  "Stop AI.bat", "Stop Library.bat"]
+
+
 def test_clone_carries_root_files_scripts_and_tools_with_empty_plan(pair, monkeypatch, capsys):
     """The drive-files step runs even when no index is copied (empty plan), verifies by
     SHA-256, skips identical files on rerun, replaces a stale copy, and --plan writes nothing."""

@@ -54,3 +54,11 @@ def test_scanner_other_metacharacters_and_block_balance():
     # for %%A in (...) is a set, not a block
     assert scan_bat('for /f "tokens=1" %%A in (`findstr /b "X=" c.conf`) do set "P=%%A"\r\n') == []
     assert scan_bat("if 1==1 (\r\n    echo x\r\n") == ["unclosed block at end of file (depth 1)"]
+
+
+def test_stop_ai_launcher_is_clean_and_runs_ai_stop():
+    stop_ai = (REPO / "Stop AI.bat").read_bytes()
+    assert b"\r\n" in stop_ai and b"\n" not in stop_ai.replace(b"\r\n", b"")
+    text = stop_ai.decode("ascii")
+    assert scan_bat(text) == []
+    assert 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai stop %*' in text

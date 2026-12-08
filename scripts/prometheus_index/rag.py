@@ -608,9 +608,16 @@ def make_handler(rag: Rag, default_k: int = 5):
                 if code == 200 and not save and save_echo is not None:
                     res["chat_id"] = save_echo
                 if code == 200 and save and rag.store is not None:
-                    chat = rag.store.append_turn(chat_id, q, res["answer"],
-                                                 res.get("thinking") or "", res.get("sources"))
-                    res["chat_id"] = chat["id"]
+                    try:
+                        chat = rag.store.append_turn(chat_id, q, res["answer"],
+                                                     res.get("thinking") or "",
+                                                     res.get("sources"))
+                        res["chat_id"] = chat["id"]
+                        res["saved"] = True
+                    except (OSError, StoreError) as e:
+                        # the answer is already computed: return it, and say it was not saved
+                        res["saved"] = False
+                        res["save_error"] = f"{type(e).__name__}: {e}"
                 res["seconds"] = round(time.time() - t0, 3)
                 return self._send(code, res)
             except StoreError as e:

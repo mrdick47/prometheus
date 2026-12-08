@@ -678,12 +678,33 @@ copied by a deploy, so the drive's own settings (for example `J:\config\clone.co
 4. Copy the files from that exact commit (zip or blobs), then **hash-check** each deployed file
    against the git blob (SHA-256 of the file = SHA-256 of `git show <sha>:<path>`). Then delete
    the renamed-away or deleted files from `J:\scripts`, so an old name cannot keep working.
+4a. Missing config files: run `python -m prometheus_index.deployguard ensure-config <drive root>`
+   (`--plan` lists only). It creates each of `config\prometheus.conf`, `clone.conf`, `host.conf`,
+   `index.conf` and `sources.conf` that the drive lacks from the repo default in
+   `scripts\defaults\`, logs each created file, and never overwrites an existing one (see
+   [Missing files are generated](#missing-files-are-generated)).
 5. Venv changes (new pip pins, e.g. `requirements-ocr.txt`) and drive tools (`torch tools fetch`,
    `torch seed` / `torch tools update`, which write only under `apps\`) only when the deploy plan
    lists them.
 6. Smoke test: `torch status`, `torch jobs`, `torch verify <one source>`, `torch help`,
    `torch kiwix status`.
 7. Roll back by copying the backup folder over `J:\scripts` and deleting the files the deploy added.
+
+### Missing files are generated
+
+Richard, 2026-12-08: "If there are ever any missing files, they should be generated new." When a
+config file the launchers or tools read is missing on a drive, it is created from the repo default
+kept in `scripts\defaults\` (the same content as the repo's `config\`; a test keeps the two equal),
+and the creation is logged. An existing file is never overwritten, so a drive's own settings stay.
+
+- **Deploy:** after copying `scripts\`, run `python -m prometheus_index.deployguard ensure-config <drive root>`.
+- **Start scripts:** `Initialize-Prometheus` (PowerShell) and `prometheus_init` (shell) restore
+  missing files before reading `prometheus.conf`, so `Start AI.bat`, `torch ai start` and the other
+  launchers no longer stop with "config not found". Before this, a missing `prometheus.conf` also
+  crashed the logger under StrictMode (`$script:PROMETHEUS_LOG_FILE` not set yet); logging now falls
+  back to the console.
+- **Clone:** after the drive-files step, the target's missing config files are created from
+  `scripts\defaults\` (the source drive's own config is not copied over).
 
 ### Changing a drive's clone.conf
 

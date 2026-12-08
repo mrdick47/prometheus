@@ -200,7 +200,19 @@ def test_root_launchers_pause_behavior():
     assert 'findstr /b /i "KIWIX_PORT=" "%~dp0config\\prometheus.conf"' in root["Start Library.bat"]
     assert "echo Library: http://127.0.0.1:%KPORT%/" in root["Start Library.bat"]
     assert 'findstr /b /i "RAG_PORT=" "%~dp0config\\prometheus.conf"' in root["Start AI.bat"]
-    assert "echo AI search ^(RAG^): http://127.0.0.1:%APORT%/" in root["Start AI.bat"]
+    assert "echo AI chat: http://127.0.0.1:%APORT%/" in root["Start AI.bat"]
+    # double-click (no arguments) asks for the low-tier model; arguments pass through unchanged
+    assert ('if "%~1"=="" (\n'
+            '    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai start -Tier low\n'
+            ') else (\n'
+            '    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\torch.ps1" ai start %*\n'
+            ')\n') in root["Start AI.bat"]
+    # opens the chat page only when torch succeeded
+    assert ('if "%RC%"=="0" (\n'
+            '    echo.\n'
+            '    echo AI chat: http://127.0.0.1:%APORT%/\n'
+            '    start "" "http://127.0.0.1:%APORT%/"\n'
+            ')\n') in root["Start AI.bat"]
     # Search: double-click (no arguments) always pauses; with arguments only on error
     sb = root["Search.bat"]
     assert 'set "DBL=1"' in sb

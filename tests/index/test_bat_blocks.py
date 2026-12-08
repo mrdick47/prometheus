@@ -37,7 +37,9 @@ def test_scanner_catches_the_original_start_ai_bug():
     fixed = original.replace("(RAG)", "^(RAG^)")
     assert scan_bat(fixed) == []
     current = (REPO / "Start AI.bat").read_bytes().decode("ascii")
-    assert "echo AI search ^(RAG^): http://127.0.0.1:%APORT%/" in current
+    assert scan_bat(current) == []
+    # the browser is opened only after a successful start, inside the success block
+    assert 'start "" "http://127.0.0.1:%APORT%/"' in current
 
 
 def test_scanner_other_metacharacters_and_block_balance():

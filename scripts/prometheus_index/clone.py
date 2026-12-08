@@ -643,6 +643,25 @@ def format_models(mp: ModelPlan) -> list[str]:
     return lines
 
 
+def _check_pinned(copy: Path, rel: str, log: Log) -> None:
+    """A copied file that scripts/models.manifest pins must match its size and sha256 (a warning
+    only: the clone already verified the copy against its source; this says the source itself
+    is not the pinned file, e.g. a truncated or different download)."""
+    from . import models
+    try:
+        entry = models.lookup(models.load_manifest(), rel)
+    except (OSError, ValueError):
+        return    # no readable manifest: nothing is pinned
+    if entry is None:
+        return
+    why = models.check_file(copy, entry)
+    if why:
+        log.warn(f"models: {rel}: {why} (scripts/models.manifest); the copy is kept, "
+                 f"re-download it with `torch models fetch`")
+    else:
+        log.info(f"models: {rel}: sha256 matches scripts/models.manifest")
+
+
 def carry_models(src_root: Path, dst_root: Path, mp: ModelPlan | None, log: Log) -> None:
     """Copy the planned model files, SHA-256 verified, skipping identical target copies.
     Warnings only: never changes the clone's exit code."""
@@ -670,6 +689,7 @@ def carry_models(src_root: Path, dst_root: Path, mp: ModelPlan | None, log: Log)
                 continue
             _copy_verified(s, d)
             copied += 1
+            _check_pinned(d, f, log)
         except (OSError, CloneError) as e:
             failed.append(f)
             log.warn(f"models: {f}: {e}; skipped (the clone continues)")

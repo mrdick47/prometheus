@@ -97,6 +97,11 @@ def test_explicit_override_and_none(drives, monkeypatch, capsys):
     assert not drives.on_target("models/embed/mini/model.onnx")
 
     drives.conf("none")
+    # the first run seeded the target's missing clone.conf from the source drive's; the target's
+    # own clone.conf wins from then on, so change it there too
+    if (drives.i / "config" / "clone.conf").exists():
+        (drives.i / "config" / "clone.conf").write_text(
+            "[clone]\nsources=\nlayout=standalone\nbudget_gb=0\nheadroom_gb=0\nmodels=none\n")
     for rel in ("models/low/small.llamafile", "models/mid/big.gguf"):
         (drives.i / rel).unlink()
     code, out = drives.run(monkeypatch, capsys)

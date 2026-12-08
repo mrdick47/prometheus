@@ -51,27 +51,82 @@ prometheus_die() {
 # never overwritten.
 PROMETHEUS_CONFIG_FILES=(prometheus.conf clone.conf host.conf index.conf sources.conf)
 
+# Creates the missing config files with deployguard ensure-config, which places each file only
+# if it is still absent (hard link, or renameat2 RENAME_NOREPLACE where hard links are not
+# supported). Without Python, `ln` (a hard link, which also fails if the target exists) from a
+# mktemp temp file does the same; when hard links are not supported either, the file is skipped
+# and logged, never overwritten.
+PROMETHEUS_PENDING_LOG=()
+
+prometheus_find_python() {
+  local c
+  if [[ -n "${PROMETHEUS_PYTHON:-}" ]]; then
+    if [[ -x "${PROMETHEUS_PYTHON}" ]] || command -v "${PROMETHEUS_PYTHON}" >/dev/null 2>&1; then
+      printf '%s\n' "${PROMETHEUS_PYTHON}"
+    fi
+    return
+  fi
+  for c in "${PROMETHEUS_ROOT}/run/venv-index/bin/python" python3 python; do
+    if command -v "$c" >/dev/null 2>&1 || [[ -x "$c" ]]; then
+      printf '%s\n' "$c"
+      return
+    fi
+  done
+}
+
 prometheus_restore_missing_configs() {
-  local lib_dir defaults name target tmp
+  local lib_dir scripts_dir defaults name target tmp py out rc
   lib_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  defaults="${lib_dir}/../defaults"
+  scripts_dir="$(CDPATH='' cd -- "${lib_dir}/.." && pwd)"
+  defaults="${scripts_dir}/defaults"
+  PROMETHEUS_PENDING_LOG=()
+  py="$(prometheus_find_python)"
+  if [[ -n "${py}" ]]; then
+    rc=0
+    out="$(PYTHONPATH="${scripts_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
+      "${py}" -m prometheus_index.deployguard ensure-config "${PROMETHEUS_ROOT}" 2>&1)" || rc=$?
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] && PROMETHEUS_PENDING_LOG+=("${line}")
+    done <<<"${out}"
+    # exit 0, or 1 when a file was skipped or has no default: both are reported, never retried
+    # with another method. Other exit codes mean Python itself failed: use hard links.
+    if [[ "${rc}" -eq 0 || "${rc}" -eq 1 ]]; then
+      return
+    fi
+    PROMETHEUS_PENDING_LOG+=("ensure-config exited ${rc}; trying hard links instead")
+  fi
   for name in "${PROMETHEUS_CONFIG_FILES[@]}"; do
     target="${PROMETHEUS_ROOT}/config/${name}"
     [[ -e "${target}" ]] && continue
     if [[ ! -f "${defaults}/${name}" ]]; then
-      prometheus_log WARN "config/${name} is missing and there is no default in ${defaults}"
+      PROMETHEUS_PENDING_LOG+=("config/${name} is missing and there is no default in ${defaults}")
       continue
     fi
     mkdir -p "${PROMETHEUS_ROOT}/config"
-    tmp="${target}.new-$$"
-    cp -- "${defaults}/${name}" "${tmp}"
-    if [[ -e "${target}" ]]; then
+    tmp="$(mktemp "${PROMETHEUS_ROOT}/config/.${name}.XXXXXX")" || continue
+    if ! cp -- "${defaults}/${name}" "${tmp}"; then
       rm -f -- "${tmp}"
       continue
     fi
-    mv -- "${tmp}" "${target}"
-    prometheus_log INFO "config/${name} was missing: created it from the repo default (scripts/defaults/${name})"
+    chmod --reference="${defaults}/${name}" "${tmp}" 2>/dev/null ||
+      chmod 644 "${tmp}" 2>/dev/null || true   # mktemp makes 600; GNU --reference, BSD fallback
+    if ln -- "${tmp}" "${target}" 2>/dev/null; then
+      PROMETHEUS_PENDING_LOG+=("config/${name} was missing: created it from the repo default (scripts/defaults/${name})")
+    elif [[ -e "${target}" ]]; then
+      PROMETHEUS_PENDING_LOG+=("config/${name} appeared meanwhile: kept the existing file")
+    else
+      PROMETHEUS_PENDING_LOG+=("config/${name} is missing and was not created: hard links are not supported here; nothing was overwritten")
+    fi
+    rm -f -- "${tmp}"
   done
+}
+
+prometheus_flush_pending_log() {
+  local line
+  for line in "${PROMETHEUS_PENDING_LOG[@]:-}"; do
+    [[ -n "${line}" ]] && prometheus_log INFO "${line}"
+  done
+  PROMETHEUS_PENDING_LOG=()
 }
 
 # Load KEY=VALUE from config, then let the environment override.
@@ -608,6 +663,55 @@ prometheus_resolve_tier_model() {
   return 1
 }
 
+# Full GPU offload for llamafile 0.10.7 (docs/support.md: NVIDIA and AMD need "-ngl 999" for
+# maximum offloading; Apple Metal offloads by default; llamafile silently falls back to the
+# CPU when no GPU backend can be set up). Added only when this computer has a GPU llamafile can
+# use, so CPU-only hosts start as before. LLAMAFILE_GPU_OFFLOAD (config/prometheus.conf):
+# auto (default) | always | never.
+LLAMAFILE_GPU_OFFLOAD_ARGS=(-ngl 999)
+
+prometheus_llamafile_args_set_gpu() {
+  local t k
+  for t in "$@"; do
+    k="${t%%=*}"
+    k="$(printf '%s' "${k}" | tr '[:upper:]_' '[:lower:]-')"
+    case "${k}" in
+      -ngl|--gpu-layers|--n-gpu-layers|--gpu|-c|--cpu) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+prometheus_gpu_for_offload() {
+  local vram
+  vram="$(prometheus_nvidia_vram_gb 2>/dev/null || printf '0')"
+  if prometheus_ge "${vram:-0}" 0.1; then
+    return 0
+  fi
+  prometheus_detect_gpu
+  [[ "${PROMETHEUS_HAS_DISCRETE_GPU}" = "1" ]]
+}
+
+# Prints the GPU offload arguments to append (nothing when none).
+prometheus_gpu_offload_args() {
+  local mode="${LLAMAFILE_GPU_OFFLOAD:-auto}"
+  mode="$(printf '%s' "${mode}" | tr '[:upper:]' '[:lower:]')"
+  case "${mode}" in
+    auto|always|never) ;;
+    *)
+      prometheus_log WARN "LLAMAFILE_GPU_OFFLOAD=${mode} is not auto, always or never; using auto"
+      mode=auto
+      ;;
+  esac
+  [[ "${mode}" = never ]] && return 0
+  if prometheus_llamafile_args_set_gpu "$@"; then
+    return 0
+  fi
+  if [[ "${mode}" = always ]] || prometheus_gpu_for_offload; then
+    printf '%s\n' "${LLAMAFILE_GPU_OFFLOAD_ARGS[@]}"
+  fi
+}
+
 prometheus_next_tier() {
   case "$1" in
     high) printf 'mid\n' ;;
@@ -636,10 +740,16 @@ prometheus_start_llamafile_once() {
   fi
   # shellcheck disable=SC2206
   local extra=( ${LLAMAFILE_ARGS} )
+  local gpu=() g
+  while IFS= read -r g; do
+    [[ -n "${g}" ]] && gpu+=("${g}")
+  done < <(prometheus_gpu_offload_args "${extra[@]}")
+  local gpu_note="no -ngl (CPU, or set in LLAMAFILE_ARGS)"
+  [[ "${#gpu[@]}" -gt 0 ]] && gpu_note="GPU offload ${gpu[*]}"
   local log="${LOG_DIR}/llamafile.log"
-  prometheus_log INFO "starting llamafile tier=${SELECTED_TIER} kind=${MODEL_KIND} port=${LLAMAFILE_PORT} model=${MODEL_BIN}"
+  prometheus_log INFO "starting llamafile tier=${SELECTED_TIER} kind=${MODEL_KIND} port=${LLAMAFILE_PORT} model=${MODEL_BIN}; ${gpu_note}"
   PROMETHEUS_SPAWN_NICE=1 prometheus_spawn "${LLAMAFILE_PID_FILE}" "${log}" \
-    "${cmd[@]}" "${extra[@]}" --host "${PROMETHEUS_BIND}" --port "${LLAMAFILE_PORT}" >/dev/null
+    "${cmd[@]}" "${extra[@]}" "${gpu[@]}" --host "${PROMETHEUS_BIND}" --port "${LLAMAFILE_PORT}" >/dev/null
   if prometheus_wait_healthy "llamafile" "${LLAMAFILE_PORT}" "${LLAMAFILE_HEALTH_PATH}" "${HEALTH_TIMEOUT_SEC}" "${LLAMAFILE_PID_FILE}"; then
     LLAMAFILE_START_RESULT="up"
     return
@@ -811,6 +921,7 @@ prometheus_init() {
   prometheus_load_config
   prometheus_apply_defaults
   prometheus_prepare_runtime
+  prometheus_flush_pending_log   # config lines from before the log file was set
   hostconf_load
   prometheus_log INFO "drive root: ${PROMETHEUS_ROOT}"
   prometheus_log INFO "host: $(hostconf_hostname) (host.conf section ${HOSTCONF_SECTION})"
